@@ -1,0 +1,2280 @@
+import AppKit
+import ApplicationServices
+import SQLite3
+
+// MARK: - Model
+
+enum AgentKind: String, CaseIterable {
+    case antigravity = "AGY"
+    case grok = "Grok"
+    case codex = "Codex"
+    case claude = "Claude Code"
+}
+
+struct AgentSession {
+    let id: String
+    let kind: AgentKind
+    let title: String
+    let snippet: String
+    let model: String
+    let lastModified: Date
+    var prompt: String = ""
+    var threadID: String = ""
+    var parentID: String?
+    var nickname: String?
+    var children: [AgentSession] = []
+    var isLive: Bool = false  // process alive (from discovery, never mtime)
+    // Exact busy & needs-attention flags when backed by Orca's SQLite state
+    var orcaBusy: Bool? = nil
+    var needsAttention: Bool = false
+    var isOrca: Bool = false
+    // last user/assistant entry — housekeeping writes (away_summary etc.)
+    // bump the file mtime but must not count as activity
+    var lastActivity: Date?
+    // hybrid: Orca gives exact turn state; terminal falls back to alive + recent write
+    var isBusy: Bool {
+        if let exact = orcaBusy { return isLive && exact }
+        return isLive && Date().timeIntervalSince(lastActivity ?? lastModified) < 30
+    }
+    var anyLive: Bool { isLive || children.contains { $0.isLive } }
+    var anyBusy: Bool { isBusy || children.contains { $0.isBusy } }
+    var anyAttention: Bool { needsAttention || children.contains { $0.needsAttention } }
+    var effectiveLastModified: Date { children.reduce(lastModified) { max($0, $1.lastModified) } }
+}
+
+// MARK: - Process discovery
+// Ported from open-vibe-island's ActiveAgentProcessDiscovery: "a session IS a
+// running agent process in a terminal." `ps` finds agent processes (a TTY is
+// required, which excludes headless/background sessions), `lsof` maps each
+// process to the transcript file it holds open. Liveness comes from the OS,
+// never from transcript mtimes.
+
+final class ProcessDiscovery {
+    // Claude Code appends-and-closes its transcript, so lsof usually shows no
+    // open jsonl for it — open-vibe-island falls back to the process cwd (and
+    // claims by tty so a terminal maps to one session). Codex holds its
+    // rollout file open, so the path route always works there.
+    struct Snapshot { let kind: AgentKind; let transcriptPath: String?; let cwd: String? }
+
+    // open-vibe-island uses 0.5s/0.2s here, but Process-spawn overhead under
+    // heavy load (a codex swarm compiling) blows through 0.2s and every agent
+    // reads as dead — so: generous budgets, and ONE batched lsof per poll.
+    private static let psTimeout: TimeInterval = 2.0
+    private static let lsofTimeout: TimeInterval = 2.0
+
+    func liveTranscripts() -> [Snapshot] {
+        guard let psOut = run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,command="], timeout: Self.psTimeout) else { return [] }
+        var candidates: [(pid: String, tty: String, kind: AgentKind)] = []
+        for line in psOut.split(whereSeparator: \.isNewline) {
+            let parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard parts.count == 4 else { continue }
+            let pid = String(parts[0]), tty = String(parts[2])
+            let command = String(parts[3]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard tty != "??", !command.isEmpty else { continue }  // agent must be terminal-attached
+            if isClaude(command) { candidates.append((pid, tty, .claude)) }
+            else if isCodex(command) { candidates.append((pid, tty, .codex)) }
+        }
+        let chunks = lsofChunks(pids: candidates.map(\.pid))
+        var out: [Snapshot] = []
+        var claimed = Set<String>()
+        for (pid, tty, kind) in candidates {
+            guard let lsof = chunks[pid] else { continue }
+            let cwd = workingDirectory(from: lsof)
+            // Claude subagents run in .claude/worktrees/agent-*/ — they are
+            // metadata on the parent session, not sessions of their own.
+            if kind == .claude, let cwd, cwd.contains("/.claude/worktrees/agent-") { continue }
+            switch kind {
+            case .claude:
+                let path = bestClaudeTranscript(in: lsof, cwd: cwd)
+                guard path != nil || cwd != nil else { continue }
+                // claim key: sessionID ?? tty ?? cwd — one session per terminal
+                guard claimed.insert("claude:\(path ?? tty)").inserted else { continue }
+                out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
+            case .codex:
+                guard let path = bestCodexTranscript(in: lsof),
+                      claimed.insert("codex:\(path)").inserted else { continue }
+                out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
+            case .antigravity, .grok:
+                break
+            }
+        }
+        return out
+    }
+
+    /// One lsof for all pids; -Fn output is split per-pid on its `p<pid>` markers.
+    private func lsofChunks(pids: [String]) -> [String: String] {
+        guard !pids.isEmpty,
+              let outText = run("/usr/sbin/lsof", ["-a", "-p", pids.joined(separator: ","), "-Fn"], timeout: Self.lsofTimeout) else { return [:] }
+        var chunks: [String: String] = [:]
+        var curPid: String?
+        var cur = ""
+        for line in outText.split(whereSeparator: \.isNewline) {
+            if line.first == "p" {
+                if let p = curPid { chunks[p] = cur }
+                curPid = String(line.dropFirst())
+                cur = ""
+            } else {
+                cur += line + "\n"
+            }
+        }
+        if let p = curPid { chunks[p] = cur }
+        return chunks
+    }
+
+    private func isClaude(_ command: String) -> Bool {
+        let lowered = command.lowercased()
+        if lowered.contains("/.local/bin/claude") { return true }
+        guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
+        return first == "claude" || first.hasSuffix("/claude")
+    }
+
+    private func isCodex(_ command: String) -> Bool {
+        let lowered = command.lowercased()
+        guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
+        return first == "codex" || first.hasSuffix("/codex") || lowered.contains("/codex/codex")
+    }
+
+    private func workingDirectory(from lsof: String) -> String? {
+        let lines = lsof.split(whereSeparator: \.isNewline).map(String.init)
+        for i in lines.indices where lines[i] == "fcwd" && lines.indices.contains(i + 1) {
+            let next = lines[i + 1]
+            guard next.first == "n" else { continue }
+            let v = String(next.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.hasPrefix("/") { return v }
+        }
+        return nil
+    }
+
+    private func paths(in lsof: String, containing fragment: String) -> [String] {
+        lsof.split(whereSeparator: \.isNewline).compactMap {
+            guard $0.first == "n" else { return nil }
+            let v = String($0.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.contains(fragment) && v.hasSuffix(".jsonl") ? v : nil
+        }
+    }
+
+    private func bestClaudeTranscript(in lsof: String, cwd: String?) -> String? {
+        let all = paths(in: lsof, containing: "/.claude/projects/")
+        // a claude process can hold several project transcripts open; prefer
+        // the one whose encoded project dir matches the process cwd
+        if all.count > 1, let cwd {
+            let encoded = cwd.replacingOccurrences(of: "/", with: "-")
+            if let preferred = all.first(where: { $0.contains(encoded) }) { return preferred }
+        }
+        return all.first
+    }
+
+    private func bestCodexTranscript(in lsof: String) -> String? {
+        // rollout filenames embed a timestamp, so the max name is the newest
+        paths(in: lsof, containing: "/.codex/sessions/").max {
+            URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
+                < URL(fileURLWithPath: $1).deletingPathExtension().lastPathComponent
+        }
+    }
+
+    private func run(_ path: String, _ args: [String], timeout: TimeInterval) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do { try p.run() } catch { return nil }
+        var data = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            group.leave()
+        }
+        guard group.wait(timeout: .now() + timeout) == .success else { p.terminate(); return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+// MARK: - Session scanning
+
+final class SessionScanner {
+    private let fm = FileManager.default
+    private let home = FileManager.default.homeDirectoryForCurrentUser
+
+    /// `live` = transcript paths held open by a running agent process;
+    /// `claudeCwdCounts` = encoded-project-dir → number of claude processes
+    /// with that cwd (the fallback when claude exposes no open transcript).
+    /// Together they are the sole source of truth for isRunning.
+    func scan(live: Set<String>, claudeCwdCounts: [String: Int]) -> [AgentSession] {
+        let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < 6 * 3600 }
+        let orcaSessions = scanOrca().filter(recent)
+        let orcaNativeIDs = Set(orcaSessions.map(\.threadID).filter { !$0.isEmpty })
+        let orcaCodexTimes = orcaSessions.filter { $0.kind == .codex }.map(\.lastModified)
+        let terminalCodex = groupCodex(scanCodex(live: live).filter(recent)).filter { sess in
+            if orcaNativeIDs.contains(sess.threadID) { return false }
+            // Avoid showing duplicate Codex row when Orca already tracks the same session
+            if orcaCodexTimes.contains(where: { abs($0.timeIntervalSince(sess.lastModified)) < 300 }) {
+                return false
+            }
+            return true
+        }
+        let standaloneAgy = scanStandaloneAntigravity(excludingIDs: orcaNativeIDs).filter(recent)
+        let terminalClaude = scanClaude(live: live, cwdCounts: claudeCwdCounts).filter(recent)
+        var sessions = orcaSessions + standaloneAgy + terminalClaude + terminalCodex
+        sessions.sort {
+            if $0.anyAttention != $1.anyAttention { return $0.anyAttention }
+            if $0.anyBusy != $1.anyBusy { return $0.anyBusy }
+            return $0.effectiveLastModified > $1.effectiveLastModified
+        }
+        return sessions
+    }
+
+    /// Scans standalone Antigravity Desktop, IDE, and CLI sessions under ~/.gemini/antigravity*/brain/.
+    private func scanStandaloneAntigravity(excludingIDs: Set<String>) -> [AgentSession] {
+        let roots: [(rel: String, label: String)] = [
+            (".gemini/antigravity/brain", "AGY Desktop"),
+            (".gemini/antigravity-ide/brain", "AGY IDE"),
+            (".gemini/antigravity-cli/brain", "AGY CLI"),
+        ]
+        var out: [AgentSession] = []
+        let now = Date()
+        for (rel, label) in roots {
+            let brainRoot = home.appendingPathComponent(rel)
+            guard let convDirs = try? fm.contentsOfDirectory(
+                at: brainRoot,
+                includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for dir in convDirs {
+                let convID = dir.lastPathComponent
+                if convID == "tempmediaStorage" || excludingIDs.contains(convID) { continue }
+                let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+                let targetFile = fm.fileExists(atPath: transcript.path) ? transcript : dir
+                guard let mtime = (try? targetFile.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
+                if now.timeIntervalSince(mtime) > 6 * 3600 { continue }
+
+                let info: (snippet: String, model: String, prompt: String, activity: Date?) =
+                    fm.fileExists(atPath: transcript.path) ? tailInfo(of: transcript) : (snippet: "", model: "", prompt: "", activity: nil)
+                let recentlyActive = now.timeIntervalSince(mtime) < 25
+                var sess = AgentSession(
+                    id: "agy-standalone:\(convID)",
+                    kind: .antigravity,
+                    title: label,
+                    snippet: info.snippet.isEmpty ? "\(label) session" : info.snippet,
+                    model: info.model.isEmpty ? label : info.model,
+                    lastModified: mtime
+                )
+                sess.prompt = info.prompt
+                sess.threadID = convID
+                sess.isLive = recentlyActive
+                sess.lastActivity = mtime
+                out.append(sess)
+            }
+        }
+        return out
+    }
+
+    /// Reads Orca's local SQLite session store in read-only mode to discover
+    /// AGY (Antigravity), Grok, Codex, and Claude sessions running inside Orca.
+    private func scanOrca() -> [AgentSession] {
+        let dbPath = home
+            .appendingPathComponent("Library/Application Support/orca/agent-session-domain.db")
+            .path
+        guard fm.fileExists(atPath: dbPath) else { return [] }
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbPath, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 200)
+
+        let sql = """
+        SELECT
+          r.session_id,
+          COALESCE(json_extract(r.record_json, '$.provider'), ''),
+          COALESCE(json_extract(r.record_json, '$.conversationName'), ''),
+          COALESCE(json_extract(r.record_json, '$.location.workspaceId'), ''),
+          COALESCE(json_extract(r.record_json, '$.lease.claimStatus'), ''),
+          COALESCE(json_extract(r.record_json, '$.lease.ownerProcess.pid'), 0),
+          COALESCE(r.adopted_native_id, ''),
+          COALESCE(json_extract(r.record_json, '$.providerHandleChain[#-1].handle.resumeCursor'), ''),
+          COALESCE(c.last_activity_at, json_extract(r.record_json, '$.updatedAt'), 0),
+          CASE WHEN c.derived_turn_item_id IS NOT NULL AND c.derived_turn_item_id != '' THEN 1 ELSE 0 END,
+          CASE WHEN EXISTS (
+            SELECT 1 FROM journal_items ji
+            WHERE ji.session_id = r.session_id
+              AND ji.lifecycle_state = 'running'
+              AND (
+                ji.payload_json LIKE '%ask_question%'
+                OR ji.payload_json LIKE '%permission%'
+                OR ji.payload_json LIKE '%approval%'
+                OR ji.payload_json LIKE '%request_user_input%'
+                OR ji.payload_json LIKE '%awaiting%'
+              )
+          ) THEN 1 ELSE 0 END
+        FROM agent_session_records r
+        LEFT JOIN journal_chat_state c ON r.session_id = c.session_id
+        ORDER BY COALESCE(c.last_activity_at, json_extract(r.record_json, '$.updatedAt'), 0) DESC
+        LIMIT 25;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+
+        func colStr(_ idx: Int32) -> String {
+            guard let ptr = sqlite3_column_text(stmt, idx) else { return "" }
+            return String(cString: ptr)
+        }
+
+        var out: [AgentSession] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let sid = colStr(0)
+            let provider = colStr(1).lowercased()
+            let convName = colStr(2).trimmingCharacters(in: .whitespacesAndNewlines)
+            let workspaceId = colStr(3)
+            let claimStatus = colStr(4)
+            let pid = Int32(sqlite3_column_int(stmt, 5))
+            let nativeId = colStr(6)
+            let resumeCursor = colStr(7)
+            let tsMs = sqlite3_column_int64(stmt, 8)
+            let isBusy = sqlite3_column_int(stmt, 9) == 1
+            let needsDecision = sqlite3_column_int(stmt, 10) == 1
+
+            let kind: AgentKind
+            switch provider {
+            case "antigravity", "agy": kind = .antigravity
+            case "grok": kind = .grok
+            case "codex": kind = .codex
+            case "claude", "claude-code": kind = .claude
+            default: continue
+            }
+
+            let workspacePath = workspaceId.components(separatedBy: "::").last ?? workspaceId
+            let workspaceName = (workspacePath as NSString).lastPathComponent
+            let title = workspaceName.isEmpty ? "Orca" : workspaceName
+
+            var model = ""
+            if let data = resumeCursor.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let m = obj["model"] as? String {
+                model = m
+            }
+
+            let pidAlive = pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
+            let isLive = (claimStatus == "live") && (pid == 0 || pidAlive)
+            let modified = tsMs > 0 ? Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0) : Date.distantPast
+
+            var sess = AgentSession(
+                id: "orca:\(sid)",
+                kind: kind,
+                title: title,
+                snippet: convName.isEmpty ? "Orca \(kind.rawValue) session" : convName,
+                model: model.isEmpty ? "Orca" : model,
+                lastModified: modified
+            )
+            sess.prompt = convName
+            sess.threadID = nativeId
+            sess.isLive = isLive
+            sess.orcaBusy = isBusy
+            sess.needsAttention = isLive && needsDecision
+            sess.isOrca = true
+            sess.lastActivity = modified
+            out.append(sess)
+        }
+        return out
+    }
+
+    /// Fold Codex subagent rollouts under their root thread as children.
+    private func groupCodex(_ nodes: [AgentSession]) -> [AgentSession] {
+        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.threadID, $0) })
+        func rootKey(_ n: AgentSession) -> String {
+            var cur = n, hops = 0
+            while let p = cur.parentID, hops < 10 {
+                guard let parent = byID[p] else { return p }  // parent aged out: group under its id anyway
+                cur = parent; hops += 1
+            }
+            return cur.threadID
+        }
+        var groups: [String: [AgentSession]] = [:]
+        for n in nodes { groups[rootKey(n), default: []].append(n) }
+        var out: [AgentSession] = []
+        for (key, members) in groups {
+            var parent = byID[key] ?? members.sorted { $0.lastModified > $1.lastModified }[0]
+            var kids = members.filter { $0.threadID != parent.threadID }
+            kids.sort { $0.lastModified > $1.lastModified }
+            // One codex process serves the whole thread group but holds only
+            // its most recently opened rollout fd — so liveness observed on
+            // any member means the shared process is alive for all of them.
+            if parent.isLive || kids.contains(where: { $0.isLive }) {
+                parent.isLive = true
+                for i in kids.indices { kids[i].isLive = true }
+            }
+            parent.children = kids
+            out.append(parent)
+        }
+        return out
+    }
+
+    private func scanClaude(live: Set<String>, cwdCounts: [String: Int]) -> [AgentSession] {
+        var out: [AgentSession] = []
+        let root = home.appendingPathComponent(".claude/projects")
+        guard let projects = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return out }
+        for proj in projects {
+            guard let files = try? fm.contentsOfDirectory(at: proj, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            var dated: [(URL, Date)] = files.compactMap { f in
+                guard f.pathExtension == "jsonl",
+                      let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
+                return (f, m)
+            }
+            dated.sort { $0.1 > $1.1 }
+            // cwd fallback: N claude processes in this project dir make its N
+            // newest transcripts live (claude keeps no transcript fd open)
+            let liveByCwd = cwdCounts[proj.lastPathComponent] ?? 0
+            for (idx, (f, mtime)) in dated.enumerated() {
+                let projName = proj.lastPathComponent.split(separator: "-").last.map(String.init) ?? proj.lastPathComponent
+                let info = tailInfo(of: f)
+                var sess = AgentSession(id: f.path, kind: .claude, title: projName,
+                                        snippet: info.snippet, model: info.model, lastModified: mtime)
+                sess.prompt = info.prompt
+                sess.lastActivity = info.activity
+                sess.isLive = live.contains(f.path) || idx < liveByCwd
+                sess.children = claudeSubagents(sessionFile: f, parentLive: sess.isLive)
+                out.append(sess)
+            }
+        }
+        return out
+    }
+
+    private func scanCodex(live: Set<String>) -> [AgentSession] {
+        var out: [AgentSession] = []
+        let root = home.appendingPathComponent(".codex/sessions")
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return out }
+        for case let f as URL in en where f.pathExtension == "jsonl" {
+            guard let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
+            // Skip old files early to avoid reading them
+            if Date().timeIntervalSince(mtime) > 6 * 3600 { continue }
+            let meta = codexMeta(of: f)
+            let info = tailInfo(of: f)
+            var sess = AgentSession(id: f.path, kind: .codex, title: meta.title,
+                                    snippet: info.snippet, model: info.model, lastModified: mtime)
+            sess.prompt = info.prompt
+            // Support both CLI Codex (open fd) and Codex Desktop (recent session writes without TTY)
+            sess.isLive = live.contains(f.path) || Date().timeIntervalSince(mtime) < 25
+            sess.threadID = meta.id
+            sess.parentID = meta.parentID
+            sess.nickname = meta.nickname
+            out.append(sess)
+        }
+        return out
+    }
+
+    /// Claude Code subagent transcripts live in <proj>/<session-uuid>/subagents/agent-*.jsonl
+    private func claudeSubagents(sessionFile f: URL, parentLive: Bool) -> [AgentSession] {
+        let dir = f.deletingPathExtension().appendingPathComponent("subagents")
+        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
+        var kids: [AgentSession] = []
+        for c in files where c.pathExtension == "jsonl" {
+            guard let mtime = (try? c.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  Date().timeIntervalSince(mtime) < 6 * 3600 else { continue }
+            let info = tailInfo(of: c)
+            var kid = AgentSession(id: c.path, kind: .claude, title: "subagent",
+                                   snippet: info.snippet, model: info.model, lastModified: mtime)
+            // no nicknames here — label with the task it was given
+            kid.nickname = info.prompt.isEmpty ? "subagent" : String(info.prompt.prefix(40))
+            // subagents share the parent process (open-vibe-island tracks them
+            // as parent metadata) — liveness inherits, busyness from writes
+            kid.isLive = parentLive
+            kid.lastActivity = info.activity
+            kids.append(kid)
+        }
+        return kids.sorted { $0.lastModified > $1.lastModified }
+    }
+
+    private func codexMeta(of file: URL) -> (title: String, id: String, parentID: String?, nickname: String?) {
+        guard let fh = try? FileHandle(forReadingFrom: file) else { return ("Codex", file.path, nil, nil) }
+        defer { try? fh.close() }
+        let head = fh.readData(ofLength: 262_144)
+        guard let line = String(data: head, encoding: .utf8)?.split(separator: "\n").first,
+              let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+              let payload = obj["payload"] as? [String: Any] else { return ("Codex", file.path, nil, nil) }
+        let title = ((payload["cwd"] as? String).map { ($0 as NSString).lastPathComponent }) ?? "Codex"
+        let id = (payload["id"] as? String) ?? file.path
+        let parentID = payload["parent_thread_id"] as? String
+        let nickname = (((payload["source"] as? [String: Any])?["subagent"] as? [String: Any])?["thread_spawn"] as? [String: Any])?["agent_nickname"] as? String
+        return (title, id, parentID, nickname)
+    }
+
+    private static let isoParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    /// Read the tail of a jsonl transcript: last human-readable text + model
+    /// name + timestamp of the last conversational (user/assistant) entry.
+    private func tailInfo(of file: URL) -> (snippet: String, model: String, prompt: String, activity: Date?) {
+        guard let fh = try? FileHandle(forReadingFrom: file) else { return ("", "", "", nil) }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let readLen: UInt64 = min(size, 131_072)
+        try? fh.seek(toOffset: size - readLen)
+        guard let data = try? fh.readToEnd(),
+              let text = String(data: data, encoding: .utf8) else { return ("", "", "", nil) }
+        var snippet = "", model = "", prompt = ""
+        var activity: Date?
+        for line in text.split(separator: "\n").reversed() {
+            if model.isEmpty, let r = line.range(of: #""model":"([^"]+)""#, options: .regularExpression) {
+                model = String(line[r].dropFirst(9).dropLast(1))
+                model = model.replacingOccurrences(of: "claude-", with: "")
+            }
+            if snippet.isEmpty || prompt.isEmpty || activity == nil,
+               let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
+                if snippet.isEmpty, let s = extractText(obj) { snippet = s }
+                if prompt.isEmpty, let p = extractUserPrompt(obj) { prompt = p }
+                // "system" entries (away_summary, compaction notes…) are
+                // housekeeping, not activity
+                if activity == nil, let ty = obj["type"] as? String,
+                   ty == "user" || ty == "assistant",
+                   let ts = obj["timestamp"] as? String {
+                    activity = Self.isoParser.date(from: ts)
+                }
+            }
+            if !snippet.isEmpty && !model.isEmpty && !prompt.isEmpty && activity != nil { break }
+        }
+        if model.isEmpty, size > readLen {
+            // model can appear only early in long transcripts — check the head too
+            try? fh.seek(toOffset: 0)
+            if let head = try? fh.read(upToCount: 65_536),
+               let headText = String(data: head, encoding: .utf8),
+               let r = headText.range(of: #""model":"([^"]+)""#, options: .regularExpression) {
+                model = String(headText[r].dropFirst(9).dropLast(1))
+                    .replacingOccurrences(of: "claude-", with: "")
+            }
+        }
+        return (snippet, model, prompt, activity)
+    }
+
+    /// The user's own message, if this line is one.
+    private func extractUserPrompt(_ obj: [String: Any]) -> String? {
+        // Codex: {"payload":{"type":"user_message","message":"..."}}
+        if let payload = obj["payload"] as? [String: Any],
+           payload["type"] as? String == "user_message",
+           let m = payload["message"] as? String { return clean(m) }
+        // Claude: {"type":"user","message":{"content":"..." | [{"type":"text","text":...}]}}
+        if obj["type"] as? String == "user", let msg = obj["message"] as? [String: Any] {
+            if let c = msg["content"] as? String { return clean(c) }
+            if let arr = msg["content"] as? [[String: Any]] {
+                for part in arr where part["type"] as? String == "text" {
+                    if let t = part["text"] as? String { return clean(t) }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractText(_ obj: [String: Any]) -> String? {
+        // Claude: {"message": {"content": [{"type":"text","text":...}] | "..."}}
+        var content: Any? = nil
+        if let msg = obj["message"] as? [String: Any] { content = msg["content"] }
+        // Codex: {"payload": {"content": [...]}} or nested message
+        if content == nil, let payload = obj["payload"] as? [String: Any] {
+            content = payload["content"] ?? (payload["message"] as? [String: Any])?["content"]
+        }
+        if let s = content as? String { return clean(s) }
+        if let arr = content as? [[String: Any]] {
+            for part in arr.reversed() {
+                if let t = part["text"] as? String { return clean(t) }
+            }
+        }
+        return nil
+    }
+
+    private func clean(_ s: String) -> String? {
+        var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.hasPrefix("<") || t.hasPrefix("{") { return nil }  // skip system-reminder / tool json
+        t = t.replacingOccurrences(of: "\n", with: " ")
+        if t.count > 90 { t = String(t.prefix(90)) + "…" }
+        return t
+    }
+}
+
+// MARK: - Peeko-inspired Soft Gradient Buddy Art
+
+enum BuddyMood {
+    case attention // needs user decision / approval: amber glow + ? badge
+    case working   // bouncy, glancing eyes, active glow
+    case done      // happy ^ ^ eyes + clean green check badge
+    case idle      // calm, dimmed, sleeping eyes
+    case sleeping  // cozy closed eyes, resting beside notch
+}
+
+enum BuddyShape: Int, CaseIterable {
+    case cloud = 0
+    case star
+    case squircle
+    case clover
+    case arch
+    case droplet
+}
+
+struct ActiveBuddy: Equatable {
+    let id: String
+    let kind: AgentKind
+    let variant: Int
+    let mood: BuddyMood
+}
+
+enum BuddyArt {
+    /// Stable deterministic variant index (0..<6) for a session ID so each session keeps its own shape & gradient.
+    static func variant(for sessionID: String) -> Int {
+        var h: UInt64 = 14695981039346656037
+        for b in sessionID.utf8 {
+            h ^= UInt64(b)
+            h = h &* 1099511628211
+        }
+        return Int(h % 6)
+    }
+
+    /// 6 cohesive dreamy luminous gradient palettes inspired by Peeko's Gradient series.
+    static func palette(variant: Int) -> (c1: NSColor, c2: NSColor, c3: NSColor) {
+        let idx = abs(variant) % 6
+        switch idx {
+        case 0:
+            // Powder-cyan -> sky cornflower -> soft periwinkle-lilac
+            return (
+                NSColor(red: 0.52, green: 0.90, blue: 1.00, alpha: 1),
+                NSColor(red: 0.32, green: 0.62, blue: 1.00, alpha: 1),
+                NSColor(red: 0.66, green: 0.56, blue: 1.00, alpha: 1)
+            )
+        case 1:
+            // Sunlit apricot -> warm tangerine -> dreamy rose-coral
+            return (
+                NSColor(red: 1.00, green: 0.84, blue: 0.42, alpha: 1),
+                NSColor(red: 1.00, green: 0.52, blue: 0.34, alpha: 1),
+                NSColor(red: 1.00, green: 0.44, blue: 0.62, alpha: 1)
+            )
+        case 2:
+            // Soft butter-lime -> fresh mint -> luminous aqua
+            return (
+                NSColor(red: 0.78, green: 0.96, blue: 0.48, alpha: 1),
+                NSColor(red: 0.24, green: 0.86, blue: 0.66, alpha: 1),
+                NSColor(red: 0.22, green: 0.76, blue: 0.90, alpha: 1)
+            )
+        case 3:
+            // Soft lavender -> orchid-pink -> warm peach-blush
+            return (
+                NSColor(red: 0.74, green: 0.56, blue: 1.00, alpha: 1),
+                NSColor(red: 1.00, green: 0.48, blue: 0.74, alpha: 1),
+                NSColor(red: 1.00, green: 0.74, blue: 0.58, alpha: 1)
+            )
+        case 4:
+            // Soft sky -> electric periwinkle -> lavender-violet
+            return (
+                NSColor(red: 0.54, green: 0.80, blue: 1.00, alpha: 1),
+                NSColor(red: 0.52, green: 0.48, blue: 1.00, alpha: 1),
+                NSColor(red: 0.88, green: 0.54, blue: 0.98, alpha: 1)
+            )
+        default:
+            // Warm lemon -> juicy mango -> soft coral-pink
+            return (
+                NSColor(red: 1.00, green: 0.92, blue: 0.42, alpha: 1),
+                NSColor(red: 1.00, green: 0.64, blue: 0.30, alpha: 1),
+                NSColor(red: 1.00, green: 0.44, blue: 0.54, alpha: 1)
+            )
+        }
+    }
+
+    private static func smoothstep(_ x: CGFloat) -> CGFloat {
+        let c = max(0, min(1, x))
+        return c * c * (3 - 2 * c)
+    }
+
+    /// Natural gaze choreography: holds a look direction, then glides smoothly to the next.
+    private static func gazeOffset(t: CGFloat, seed: CGFloat) -> (CGFloat, CGFloat) {
+        let targets: [(CGFloat, CGFloat)] = [
+            (0.22, 0.04),   // glancing right (toward notch)
+            (0.22, 0.04),   // hold
+            (-0.18, 0.08),  // curious glance up-left
+            (-0.18, 0.08),  // hold
+            (0.16, -0.08),  // glance down-right
+            (0.0, 0.06),    // look slightly up
+        ]
+        let period: CGFloat = 1.6
+        let shifted = max(0, t + seed)
+        let idx = Int(floor(shifted / period)) % targets.count
+        let nextIdx = (idx + 1) % targets.count
+        let local = (shifted.truncatingRemainder(dividingBy: period)) / period
+        let blend = local < 0.72 ? 0 : smoothstep((local - 0.72) / 0.28)
+        let a = targets[idx], b = targets[nextIdx]
+        return (a.0 + (b.0 - a.0) * blend, a.1 + (b.1 - a.1) * blend)
+    }
+
+    /// 6 distinct playful silhouettes (cloud, star, squircle, clover, arch, droplet).
+    private static func shapePath(for shape: BuddyShape, in r: CGRect) -> CGPath {
+        let cx = r.midX, cy = r.midY
+        let w = r.width, h = r.height
+        switch shape {
+        case .cloud:
+            let p = CGMutablePath()
+            let rTop = w * 0.28, rLeft = w * 0.26, rRight = w * 0.25
+            let baseY = cy - h * 0.12
+            p.addEllipse(in: CGRect(x: cx - rTop, y: cy - h * 0.02, width: rTop * 2, height: rTop * 2))
+            p.addEllipse(in: CGRect(x: cx - w * 0.44, y: baseY - rLeft * 0.65, width: rLeft * 2, height: rLeft * 1.9))
+            p.addEllipse(in: CGRect(x: cx + w * 0.44 - rRight * 2, y: baseY - rRight * 0.65, width: rRight * 2, height: rRight * 1.9))
+            p.addRoundedRect(in: CGRect(x: cx - w * 0.36, y: baseY - rLeft * 0.65, width: w * 0.72, height: h * 0.42),
+                             cornerWidth: h * 0.18, cornerHeight: h * 0.18)
+            return p
+
+        case .star:
+            let p = CGMutablePath()
+            let lobes = 5, outerR = min(w, h) * 0.47, innerR = min(w, h) * 0.33, pts = 60
+            for i in 0..<pts {
+                let a = CGFloat(i) / CGFloat(pts) * 2 * .pi - .pi / 2
+                let wave = (cos(a * CGFloat(lobes)) + 1) * 0.5
+                let rad = innerR + (outerR - innerR) * pow(wave, 0.75)
+                let pt = CGPoint(x: cx + cos(a) * rad, y: cy + sin(a) * rad)
+                if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+            }
+            p.closeSubpath()
+            return p
+
+        case .squircle:
+            let box = CGRect(x: cx - w * 0.38, y: cy - h * 0.38, width: w * 0.76, height: h * 0.76)
+            var tr = CGAffineTransform(translationX: cx, y: cy)
+                .rotated(by: 0.16)
+                .translatedBy(x: -cx, y: -cy)
+            return CGPath(roundedRect: box, cornerWidth: w * 0.24, cornerHeight: h * 0.24, transform: &tr)
+
+        case .clover:
+            let p = CGMutablePath()
+            let lobes = 4, outerR = min(w, h) * 0.46, innerR = min(w, h) * 0.31, pts = 60
+            for i in 0..<pts {
+                let a = CGFloat(i) / CGFloat(pts) * 2 * .pi + .pi / 4
+                let wave = (cos(a * CGFloat(lobes)) + 1) * 0.5
+                let rad = innerR + (outerR - innerR) * pow(wave, 0.8)
+                let pt = CGPoint(x: cx + cos(a) * rad, y: cy + sin(a) * rad)
+                if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+            }
+            p.closeSubpath()
+            return p
+
+        case .arch:
+            // Cute rainbow dome / rounded arch
+            let p = CGMutablePath()
+            let bw = w * 0.82, bh = h * 0.78
+            let x0 = cx - bw / 2, y0 = cy - bh / 2
+            p.move(to: CGPoint(x: x0, y: y0 + bh * 0.16))
+            p.addQuadCurve(to: CGPoint(x: x0 + bw * 0.16, y: y0), control: CGPoint(x: x0, y: y0))
+            p.addLine(to: CGPoint(x: x0 + bw * 0.84, y: y0))
+            p.addQuadCurve(to: CGPoint(x: x0 + bw, y: y0 + bh * 0.16), control: CGPoint(x: x0 + bw, y: y0))
+            p.addLine(to: CGPoint(x: x0 + bw, y: y0 + bh * 0.48))
+            p.addArc(center: CGPoint(x: cx, y: y0 + bh * 0.48), radius: bw / 2, startAngle: 0, endAngle: .pi, clockwise: false)
+            p.closeSubpath()
+            return p
+
+        case .droplet:
+            // Chubby playful teardrop
+            let p = CGMutablePath()
+            let topPt = CGPoint(x: cx, y: cy + h * 0.46)
+            let leftPt = CGPoint(x: cx - w * 0.40, y: cy - h * 0.12)
+            let botPt = CGPoint(x: cx, y: cy - h * 0.44)
+            let rightPt = CGPoint(x: cx + w * 0.40, y: cy - h * 0.12)
+            p.move(to: topPt)
+            p.addCurve(to: leftPt, control1: CGPoint(x: cx - w * 0.14, y: cy + h * 0.34), control2: CGPoint(x: cx - w * 0.42, y: cy + h * 0.10))
+            p.addCurve(to: botPt, control1: CGPoint(x: cx - w * 0.38, y: cy - h * 0.34), control2: CGPoint(x: cx - w * 0.18, y: cy - h * 0.44))
+            p.addCurve(to: rightPt, control1: CGPoint(x: cx + w * 0.18, y: cy - h * 0.44), control2: CGPoint(x: cx + w * 0.38, y: cy - h * 0.34))
+            p.addCurve(to: topPt, control1: CGPoint(x: cx + w * 0.42, y: cy + h * 0.10), control2: CGPoint(x: cx + w * 0.14, y: cy + h * 0.34))
+            p.closeSubpath()
+            return p
+        }
+    }
+
+    /// Draws vibrant multi-color gradient characters with big expressive white eyes & pupils (no mouth).
+    static func draw(_ ctx: CGContext, variant: Int, in rect: CGRect, mood: BuddyMood, t: CGFloat) {
+        ctx.saveGState()
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+
+        let shape = BuddyShape(rawValue: abs(variant) % BuddyShape.allCases.count) ?? .cloud
+        let pal = palette(variant: variant)
+        let s = CGFloat(abs(variant) % 6) * 1.9
+        let isStopped = (mood == .idle || mood == .sleeping)
+        let alpha: CGFloat = isStopped ? 0.42 : 1.0
+        ctx.setAlpha(alpha)
+
+        let bounce: CGFloat
+        let tilt: CGFloat
+        let sx: CGFloat
+        let sy: CGFloat
+        switch mood {
+        case .attention:
+            let wave = sin(t * 3.2 + s)
+            bounce = (wave * 0.5 + 0.5) * rect.height * 0.09
+            tilt = sin(t * 2.2 + s) * 0.08
+            sx = 1.0 - wave * 0.03
+            sy = 1.0 + wave * 0.03
+        case .working:
+            let wave = sin(t * 2.4 + s)
+            bounce = (wave * 0.5 + 0.5) * rect.height * 0.08
+            tilt = sin(t * 1.5 + s) * 0.075
+            sx = 1.0 - wave * 0.035
+            sy = 1.0 + wave * 0.035
+        case .done, .idle, .sleeping:
+            // Stopped / done buddies stay completely calm and still
+            bounce = 0
+            tilt = 0
+            sx = 1.0
+            sy = 1.0
+        }
+
+        let size = min(rect.width, rect.height) * 0.84
+        let cx = rect.midX
+        let cy = rect.midY + bounce - rect.height * 0.02
+        let shapeRect = CGRect(x: cx - size / 2, y: cy - size / 2, width: size, height: size)
+
+        ctx.translateBy(x: cx, y: cy)
+        ctx.rotate(by: tilt)
+        ctx.scaleBy(x: sx, y: sy)
+        ctx.translateBy(x: -cx, y: -cy)
+
+        let path = shapePath(for: shape, in: shapeRect)
+
+        // Dreamy soft colored Gaussian glow/shadow (Peeko style!) instead of a flat circle ring
+        if !isStopped {
+            let pulse = (mood == .working || mood == .attention) ? (sin(t * 2.8 + s) * 0.5 + 0.5) : 0.4
+            let shadowColor: CGColor
+            if mood == .attention {
+                shadowColor = NSColor(red: 1.00, green: 0.72, blue: 0.16, alpha: 0.65 + 0.25 * pulse).cgColor
+            } else if mood == .done {
+                shadowColor = NSColor(red: 0.14, green: 0.84, blue: 0.50, alpha: 0.50).cgColor
+            } else {
+                shadowColor = pal.c2.withAlphaComponent(0.45 + 0.25 * pulse).cgColor
+            }
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: size * (0.24 + 0.10 * pulse), color: shadowColor)
+            ctx.setFillColor(pal.c2.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let c1 = isStopped ? NSColor(white: 0.62, alpha: 1).cgColor : pal.c1.cgColor
+        let c2 = isStopped ? NSColor(white: 0.44, alpha: 1).cgColor : pal.c2.cgColor
+        let c3 = isStopped ? NSColor(white: 0.34, alpha: 1).cgColor : pal.c3.cgColor
+        if let lin = CGGradient(
+            colorsSpace: cs,
+            colors: [c1, c2, c3] as CFArray,
+            locations: [0.0, 0.50, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                lin,
+                start: CGPoint(x: shapeRect.minX + size * 0.10, y: shapeRect.maxY),
+                end: CGPoint(x: shapeRect.maxX - size * 0.08, y: shapeRect.minY),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+        if !isStopped, let rad1 = CGGradient(
+            colorsSpace: cs,
+            colors: [pal.c1.withAlphaComponent(0.70).cgColor, pal.c1.withAlphaComponent(0.0).cgColor] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            let p1 = CGPoint(x: shapeRect.minX + size * 0.28, y: shapeRect.maxY - size * 0.25)
+            ctx.drawRadialGradient(rad1, startCenter: p1, startRadius: 0,
+                                   endCenter: p1, endRadius: size * 0.62, options: [])
+        }
+        if !isStopped, let rad2 = CGGradient(
+            colorsSpace: cs,
+            colors: [pal.c3.withAlphaComponent(0.55).cgColor, pal.c3.withAlphaComponent(0.0).cgColor] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            let p2 = CGPoint(x: shapeRect.maxX - size * 0.20, y: shapeRect.minY + size * 0.22)
+            ctx.drawRadialGradient(rad2, startCenter: p2, startRadius: 0,
+                                   endCenter: p2, endRadius: size * 0.55, options: [])
+        }
+        ctx.restoreGState()
+
+        let eyeW = size * 0.235
+        let eyeH = size * 0.265
+        let eyeGap = eyeW * 0.90
+        let eyeY = cy + (shape == .cloud || shape == .droplet ? -size * 0.07 : -size * 0.01)
+        let leftEyeX = cx - eyeGap * 0.5
+        let rightEyeX = cx + eyeGap * 0.5
+
+        let blinkCycle = (t + s).truncatingRemainder(dividingBy: 4.4)
+        let isBlinking = (mood == .working || mood == .idle) && blinkCycle > 4.26
+
+        for ex in [leftEyeX, rightEyeX] {
+            let eRect = CGRect(x: ex - eyeW / 2, y: eyeY - eyeH / 2, width: eyeW, height: eyeH)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: eRect)
+        }
+
+        let ink = NSColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 1).cgColor
+        ctx.setFillColor(ink)
+        ctx.setStrokeColor(ink)
+        ctx.setLineCap(.round)
+        ctx.setLineWidth(max(1.2, size * 0.06))
+
+        switch mood {
+        case .done:
+            let arcR = eyeW * 0.30
+            for ex in [leftEyeX, rightEyeX] {
+                ctx.beginPath()
+                ctx.addArc(center: CGPoint(x: ex, y: eyeY - arcR * 0.32), radius: arcR,
+                           startAngle: 0.15 * .pi, endAngle: 0.85 * .pi, clockwise: false)
+                ctx.strokePath()
+            }
+        case .sleeping, .idle:
+            let arcR = eyeW * 0.28
+            for ex in [leftEyeX, rightEyeX] {
+                ctx.beginPath()
+                ctx.addArc(center: CGPoint(x: ex, y: eyeY + arcR * 0.25), radius: arcR,
+                           startAngle: 1.15 * .pi, endAngle: 1.85 * .pi, clockwise: false)
+                ctx.strokePath()
+            }
+        case .working, .attention:
+            if isBlinking && mood == .working {
+                for ex in [leftEyeX, rightEyeX] {
+                    ctx.beginPath()
+                    ctx.move(to: CGPoint(x: ex - eyeW * 0.26, y: eyeY))
+                    ctx.addLine(to: CGPoint(x: ex + eyeW * 0.26, y: eyeY))
+                    ctx.strokePath()
+                }
+            } else {
+                let gaze = (mood == .attention) ? (0.0, 0.05) : gazeOffset(t: t, seed: s)
+                let lookX = gaze.0 * eyeW
+                let lookY = gaze.1 * eyeH
+                let pupilD = eyeW * (mood == .attention ? 0.62 : 0.58)
+                for ex in [leftEyeX, rightEyeX] {
+                    let px = ex + lookX
+                    let py = eyeY + lookY
+                    ctx.fillEllipse(in: CGRect(x: px - pupilD / 2, y: py - pupilD / 2, width: pupilD, height: pupilD))
+                }
+            }
+        }
+
+        // Amber ? badge when Waiting for User Decision
+        if mood == .attention {
+            let badgeD = size * 0.38
+            let badgeRect = CGRect(x: shapeRect.maxX - badgeD * 0.78, y: shapeRect.minY, width: badgeD, height: badgeD)
+            ctx.setFillColor(NSColor(red: 1.00, green: 0.70, blue: 0.14, alpha: 1).cgColor)
+            ctx.fillEllipse(in: badgeRect)
+            let qAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: badgeD * 0.72, weight: .heavy),
+                .foregroundColor: NSColor(red: 0.10, green: 0.08, blue: 0.04, alpha: 1),
+            ]
+            let qStr = NSAttributedString(string: "?", attributes: qAttrs)
+            let qSize = qStr.size()
+            qStr.draw(at: NSPoint(x: badgeRect.midX - qSize.width / 2, y: badgeRect.midY - qSize.height / 2))
+        }
+
+        if mood == .working {
+            let cw = size * 0.25, ch = size * 0.29
+            let cardRect = CGRect(x: shapeRect.maxX - cw * 0.70, y: cy - ch * 0.75, width: cw, height: ch)
+            let cardPath = CGPath(roundedRect: cardRect, cornerWidth: cw * 0.22, cornerHeight: cw * 0.22, transform: nil)
+            ctx.setFillColor(NSColor(red: 0.10, green: 0.11, blue: 0.14, alpha: 0.96).cgColor)
+            ctx.addPath(cardPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(max(0.8, cw * 0.11))
+            for li in 0..<3 {
+                let ly = cardRect.maxY - ch * (0.28 + CGFloat(li) * 0.22)
+                let lineW = cw * (li == 2 ? 0.42 : 0.62)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: cardRect.minX + cw * 0.18, y: ly))
+                ctx.addLine(to: CGPoint(x: cardRect.minX + cw * 0.18 + lineW, y: ly))
+                ctx.strokePath()
+            }
+        }
+
+        if mood == .done {
+            let badgeD = size * 0.34
+            let badgeRect = CGRect(x: shapeRect.maxX - badgeD * 0.82, y: shapeRect.minY, width: badgeD, height: badgeD)
+            ctx.setFillColor(NSColor(red: 0.14, green: 0.84, blue: 0.50, alpha: 1).cgColor)
+            ctx.fillEllipse(in: badgeRect)
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(max(1.1, badgeD * 0.18))
+            ctx.setLineJoin(.round)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: badgeRect.minX + badgeD * 0.24, y: badgeRect.midY))
+            ctx.addLine(to: CGPoint(x: badgeRect.minX + badgeD * 0.43, y: badgeRect.minY + badgeD * 0.28))
+            ctx.addLine(to: CGPoint(x: badgeRect.maxX - badgeD * 0.22, y: badgeRect.maxY - badgeD * 0.28))
+            ctx.strokePath()
+        }
+
+        ctx.restoreGState()
+    }
+}
+
+/// Row icon: soft-gradient Peeko-inspired buddy with mood animation.
+final class BuddyIconView: NSView {
+    var mood: BuddyMood = .done
+    var variant: Int = 0
+    var t: CGFloat = 0 { didSet { needsDisplay = true } }
+    override var intrinsicContentSize: NSSize { NSSize(width: 24, height: 24) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        BuddyArt.draw(ctx, variant: variant, in: bounds, mood: mood, t: t)
+    }
+}
+
+/// Clean subtle hairline separator.
+final class SubtleSeparator: NSView {
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+        ctx.fill(bounds)
+    }
+}
+
+// MARK: - Session list popover
+
+final class SessionListController: NSViewController {
+    var sessions: [AgentSession] = [] {
+        didSet {
+            let fp = makeFingerprint(sessions)
+            if fp != lastFingerprint {
+                lastFingerprint = fp
+                rebuild()
+                onLayoutChange?()
+            }
+        }
+    }
+    var onLayoutChange: (() -> Void)?
+    var onSelectSession: ((AgentSession) -> Void)?
+    private let stack = NSStackView()
+    private var icons: [BuddyIconView] = []
+    private var animTimer: Timer?
+    private var expandedIDs = Set<String>()
+    private var lastFingerprint = ""
+    private let rowWidth: CGFloat = 436
+
+    private func makeFingerprint(_ list: [AgentSession]) -> String {
+        list.prefix(6).map { s in
+            let bucket = Int(Date().timeIntervalSince(s.lastModified) / 60)
+            return "\(s.id)|\(s.anyAttention)|\(s.anyBusy)|\(s.anyLive)|\(s.prompt)|\(s.model)|\(bucket)|\(s.children.count)|\(expandedIDs.contains(s.id))"
+        }.joined(separator: ";")
+    }
+
+    override func loadView() {
+        let v = NSView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 12, right: 14)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        v.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: v.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: v.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+        ])
+        view = v
+    }
+
+    private func rebuild() {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        icons.removeAll()
+        if sessions.isEmpty {
+            stack.addArrangedSubview(label("No recent agent sessions", size: 12, color: .secondaryLabelColor, weight: .regular))
+            return
+        }
+        for (i, s) in sessions.prefix(6).enumerated() {
+            if i > 0 {
+                let sep = SubtleSeparator()
+                sep.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(sep)
+                sep.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+                sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            }
+            stack.addArrangedSubview(row(for: s))
+            if !s.children.isEmpty {
+                let open = expandedIDs.contains(s.id)
+                let btn = NSButton(title: "\(open ? "▾" : "▸") \(s.children.count) subagent\(s.children.count == 1 ? "" : "s")",
+                                   target: self, action: #selector(toggleChildren(_:)))
+                btn.isBordered = false
+                btn.font = roundedFont(size: 10, weight: .semibold)
+                btn.contentTintColor = .systemBlue
+                btn.identifier = NSUserInterfaceItemIdentifier(s.id)
+                let wrap = NSStackView(views: [btn])
+                wrap.edgeInsets = NSEdgeInsets(top: 0, left: 32, bottom: 0, right: 0)
+                stack.addArrangedSubview(wrap)
+                if open {
+                    for child in s.children.prefix(8) {
+                        stack.addArrangedSubview(childRow(for: child))
+                    }
+                }
+            }
+        }
+        if animTimer == nil {
+            animTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                for icon in self.icons { icon.t += 0.05 }
+            }
+        }
+    }
+
+    @objc private func toggleChildren(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        if expandedIDs.contains(id) { expandedIDs.remove(id) } else { expandedIDs.insert(id) }
+        lastFingerprint = ""
+        rebuild()
+        onLayoutChange?()
+    }
+
+    private func childRow(for s: AgentSession) -> NSView {
+        let icon = BuddyIconView()
+        icon.mood = s.isBusy ? .working : (s.isLive ? .idle : .done)
+        icon.variant = BuddyArt.variant(for: s.id)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        icons.append(icon)
+
+        let name = label(s.nickname ?? (s.title.isEmpty ? s.kind.rawValue : s.title), size: 11, color: .secondaryLabelColor, weight: .semibold)
+        let tag = label("\(s.model.isEmpty ? s.kind.rawValue : s.model) · \(relative(s.lastModified))", size: 10,
+                        color: statusColor(busy: s.isBusy, live: s.isLive).withAlphaComponent(0.75), weight: .regular)
+        tag.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let top = NSStackView(views: [icon, name, spacer, tag])
+        top.orientation = .horizontal
+        top.alignment = .centerY
+        top.spacing = 8
+        top.translatesAutoresizingMaskIntoConstraints = false
+
+        var views: [NSView] = [top]
+        if !s.snippet.isEmpty {
+            let snip = label(s.snippet, size: 11, color: .secondaryLabelColor, weight: .regular)
+            snip.maximumNumberOfLines = 1
+            snip.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth - 36).isActive = true
+            views.append(snip)
+        }
+        let col = NSStackView(views: views)
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 2
+        col.edgeInsets = NSEdgeInsets(top: 2, left: 32, bottom: 2, right: 4)
+        col.translatesAutoresizingMaskIntoConstraints = false
+        col.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+        top.widthAnchor.constraint(equalToConstant: rowWidth - 36).isActive = true
+        return col
+    }
+
+    var contentHeight: CGFloat {
+        stack.fittingSize.height
+    }
+
+    private func statusColor(busy: Bool, live: Bool) -> NSColor {
+        if busy { return NSColor(red: 0.42, green: 0.78, blue: 1.0, alpha: 1) }
+        if live { return NSColor.white.withAlphaComponent(0.55) }
+        return NSColor(red: 0.30, green: 0.88, blue: 0.56, alpha: 1)
+    }
+
+    private func makePill(text: String, bg: NSColor, fg: NSColor) -> NSView {
+        let lbl = label(text, size: 10, color: fg, weight: .semibold)
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        let box = NSView()
+        box.wantsLayer = true
+        box.layer?.backgroundColor = bg.cgColor
+        box.layer?.cornerRadius = 8
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 7),
+            lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -7),
+            lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
+            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2),
+        ])
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        box.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return box
+    }
+
+    private func row(for s: AgentSession) -> NSView {
+        let isAttention = s.anyAttention
+        let isWorking = s.anyBusy
+        let isActive = isAttention || isWorking
+        let icon = BuddyIconView()
+        icon.mood = isAttention ? .attention : (isWorking ? .working : .idle)
+        icon.variant = BuddyArt.variant(for: s.id)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        icons.append(icon)
+
+        let titleColor = isActive ? NSColor.white : NSColor.white.withAlphaComponent(0.55)
+        let title = label(s.kind.rawValue, size: 13, color: titleColor, weight: .semibold)
+
+        let statusPill: NSView
+        if isAttention {
+            statusPill = makePill(
+                text: "? 等你决断",
+                bg: NSColor(red: 1.00, green: 0.70, blue: 0.14, alpha: 0.28),
+                fg: NSColor(red: 1.00, green: 0.86, blue: 0.42, alpha: 1)
+            )
+        } else if isWorking {
+            statusPill = makePill(
+                text: "● 进行中",
+                bg: NSColor(red: 0.16, green: 0.52, blue: 0.98, alpha: 0.30),
+                fg: NSColor(red: 0.52, green: 0.86, blue: 1.00, alpha: 1)
+            )
+        } else {
+            statusPill = makePill(
+                text: "已停止",
+                bg: NSColor.white.withAlphaComponent(0.08),
+                fg: NSColor.white.withAlphaComponent(0.45)
+            )
+        }
+
+        let timeText = s.model.isEmpty || s.model == "Orca"
+            ? relative(s.lastModified)
+            : "\(s.model) · \(relative(s.lastModified))"
+        let tag = label(timeText, size: 10, color: NSColor.white.withAlphaComponent(isActive ? 0.65 : 0.35), weight: .regular)
+        tag.setContentCompressionResistancePriority(.required, for: .horizontal)
+        tag.setContentHuggingPriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let top = NSStackView(views: [icon, title, statusPill, spacer, tag])
+        top.orientation = .horizontal
+        top.alignment = .centerY
+        top.spacing = 7
+        top.translatesAutoresizingMaskIntoConstraints = false
+
+        var views: [NSView] = [top]
+        let line = s.prompt.isEmpty ? s.snippet : s.prompt
+        if !line.isEmpty {
+            let snippet = label(line, size: 11.5, color: NSColor.white.withAlphaComponent(isActive ? 0.82 : 0.42), weight: .regular)
+            snippet.maximumNumberOfLines = 1
+            let snippetWrap = NSStackView(views: [snippet])
+            snippetWrap.edgeInsets = NSEdgeInsets(top: 0, left: 35, bottom: 0, right: 0)
+            snippet.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth - 48).isActive = true
+            views.append(snippetWrap)
+        }
+
+        let col = NSStackView(views: views)
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 2
+        col.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        col.translatesAutoresizingMaskIntoConstraints = false
+        col.wantsLayer = true
+        col.layer?.cornerRadius = 10
+        if isAttention {
+            col.layer?.backgroundColor = NSColor(red: 1.00, green: 0.70, blue: 0.14, alpha: 0.16).cgColor
+            col.layer?.borderWidth = 1
+            col.layer?.borderColor = NSColor(red: 1.00, green: 0.78, blue: 0.24, alpha: 0.42).cgColor
+        } else if isWorking {
+            col.layer?.backgroundColor = NSColor(red: 0.20, green: 0.56, blue: 1.00, alpha: 0.14).cgColor
+            col.layer?.borderWidth = 1
+            col.layer?.borderColor = NSColor(red: 0.38, green: 0.76, blue: 1.00, alpha: 0.32).cgColor
+        }
+        col.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+        top.widthAnchor.constraint(equalToConstant: rowWidth - 16).isActive = true
+        return col
+    }
+
+    private func roundedFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let base = NSFont.systemFont(ofSize: size, weight: weight)
+        if let desc = base.fontDescriptor.withDesign(.rounded),
+           let rounded = NSFont(descriptor: desc, size: size) {
+            return rounded
+        }
+        return base
+    }
+
+    private func label(_ text: String, size: CGFloat, color: NSColor, weight: NSFont.Weight) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = roundedFont(size: size, weight: weight)
+        l.textColor = color
+        l.lineBreakMode = .byTruncatingTail
+        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return l
+    }
+
+    private func relative(_ d: Date) -> String {
+        let s = Int(Date().timeIntervalSince(d))
+        if s < 60 { return "now" }
+        if s < 3600 { return "\(s / 60)m" }
+        return "\(s / 3600)h"
+    }
+}
+
+// MARK: - Placement & Notch window content
+
+enum PlacementMode: String {
+    case leftEdge = "leftEdge"
+    case rightEdge = "rightEdge"
+    case notch = "notch"
+    case floating = "floating"
+}
+
+enum AgentGlyphState { case inactive, running, done }
+
+final class IndicatorView: NSView {
+    var squad: [ActiveBuddy] = [] { didSet { needsDisplay = true } }
+    var placement: PlacementMode = .notch { didSet { needsDisplay = true } }
+    var t: CGFloat = 0 { didSet { needsDisplay = true } }
+    /// 0.0 = peeking 2/3 from screen edge, 1.0 = smoothly slid out to full body on hover
+    var edgeReveal: CGFloat = 0 { didSet { needsDisplay = true } }
+    var onDragMoved: ((CGPoint) -> Void)?
+    var onDragEnded: (() -> Void)?
+    var onClick: (() -> Void)?
+
+    private var dragStartScreen: CGPoint?
+    private var windowStartOrigin: CGPoint?
+    private var didDrag = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard placement == .floating, let win = window else { return }
+        dragStartScreen = NSEvent.mouseLocation
+        windowStartOrigin = win.frame.origin
+        didDrag = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard placement == .floating, let start = dragStartScreen, let orig = windowStartOrigin else { return }
+        let cur = NSEvent.mouseLocation
+        let dx = cur.x - start.x
+        let dy = cur.y - start.y
+        if hypot(dx, dy) > 3 { didDrag = true }
+        if didDrag {
+            onDragMoved?(CGPoint(x: orig.x + dx, y: orig.y + dy))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if didDrag {
+            didDrag = false
+            onDragEnded?()
+        } else {
+            onClick?()
+        }
+        dragStartScreen = nil
+        windowStartOrigin = nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let items = squad.prefix(6)
+        let count = max(1, items.count)
+        let isVertical = (placement == .leftEdge || placement == .rightEdge)
+
+        // Side-edge mode: NO clunky pill box — buddies cling directly to the screen edge,
+        // peeking 2/3 of their body out and smoothly sliding out to full body on hover!
+        if isVertical {
+            let size: CGFloat = 28
+            let gap: CGFloat = 6
+            let hiddenOffset = size * 0.34 * (1.0 - edgeReveal)  // 1/3 tucked off-edge when idle, 0 when hovered
+            let margin: CGFloat = 4 * edgeReveal                  // slight extra pop inward on hover
+
+            let centerX: CGFloat
+            if placement == .leftEdge {
+                centerX = size / 2 - hiddenOffset + margin
+            } else {
+                centerX = bounds.width - size / 2 + hiddenOffset - margin
+            }
+
+            if items.isEmpty {
+                let idleSize: CGFloat = 26
+                let idleHidden = idleSize * 0.34 * (1.0 - edgeReveal)
+                let ix = (placement == .leftEdge)
+                    ? (idleSize / 2 - idleHidden + margin)
+                    : (bounds.width - idleSize / 2 + idleHidden - margin)
+                let rect = CGRect(x: ix - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)
+                BuddyArt.draw(ctx, variant: 0, in: rect, mood: edgeReveal > 0.4 ? .working : .sleeping, t: t)
+                return
+            }
+
+            let totalH = CGFloat(count) * size + CGFloat(count - 1) * gap
+            var y = bounds.midY + totalH / 2 - size
+            for buddy in items {
+                let rect = CGRect(x: centerX - size / 2, y: y, width: size, height: size)
+                BuddyArt.draw(ctx, variant: buddy.variant, in: rect, mood: buddy.mood, t: t)
+                y -= (size + gap)
+            }
+            return
+        }
+
+        // Notch mode: seamless pure-black notch wing extension matching MacBook hardware notch!
+        if placement == .notch {
+            let b = bounds
+            let r: CGFloat = 10
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: b.minX, y: b.maxY))
+            path.line(to: NSPoint(x: b.minX, y: b.minY + r))
+            path.appendArc(withCenter: NSPoint(x: b.minX + r, y: b.minY + r), radius: r, startAngle: 180, endAngle: 270, clockwise: false)
+            path.line(to: NSPoint(x: b.maxX - r, y: b.minY))
+            path.appendArc(withCenter: NSPoint(x: b.maxX - r, y: b.minY + r), radius: r, startAngle: 270, endAngle: 0, clockwise: false)
+            path.line(to: NSPoint(x: b.maxX, y: b.maxY))
+            path.close()
+            NSColor.black.setFill()
+            path.fill()
+
+            let size: CGFloat = 22
+            let gap: CGFloat = 4
+            if items.isEmpty {
+                let rect = CGRect(x: b.minX + 8, y: b.midY - size / 2 - 1, width: size, height: size)
+                BuddyArt.draw(ctx, variant: 0, in: rect, mood: .sleeping, t: t)
+            } else {
+                var x = b.minX + 8
+                for buddy in items {
+                    let rect = CGRect(x: x, y: b.midY - size / 2 - 1, width: size, height: size)
+                    BuddyArt.draw(ctx, variant: buddy.variant, in: rect, mood: buddy.mood, t: t)
+                    x += (size + gap)
+                }
+            }
+            return
+        }
+
+        // Draw sleek translucent pill backdrop for floating mode
+        let pillRect = bounds.insetBy(dx: 1, dy: 1)
+        let radius: CGFloat = min(pillRect.width, pillRect.height) / 2
+        let pill = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 0.88).cgColor)
+        ctx.addPath(pill)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.14).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(pill)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let size: CGFloat = 23
+        let gap: CGFloat = 4
+
+        if items.isEmpty {
+            let idleSize: CGFloat = 21
+            let rect = CGRect(x: bounds.midX - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)
+            BuddyArt.draw(ctx, variant: 0, in: rect, mood: .sleeping, t: t)
+            return
+        }
+
+        // Floating horizontal pill: centered
+        let totalW = CGFloat(count) * size + CGFloat(count - 1) * gap
+        var x = bounds.midX - totalW / 2
+        for buddy in items {
+            let rect = CGRect(x: x, y: bounds.midY - size / 2, width: size, height: size)
+            BuddyArt.draw(ctx, variant: buddy.variant, in: rect, mood: buddy.mood, t: t)
+            x += (size + gap)
+        }
+    }
+}
+
+final class NotchView: NSView {
+    var expanded = false { didSet { needsDisplay = true } }
+    var placement: PlacementMode = .notch { didSet { needsDisplay = true } }
+    var barHeight: CGFloat = 32
+    var onCollapse: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { }
+    override func mouseUp(with event: NSEvent) { onCollapse?() }
+    override func rightMouseUp(with event: NSEvent) {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "Quit Orca Agent Notch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds
+        if expanded {
+            let r: CGFloat = 16
+            let card = b.insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(roundedRect: card, xRadius: r, yRadius: r)
+            NSColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 0.96).setFill()
+            path.fill()
+            NSColor.white.withAlphaComponent(0.12).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+    }
+}
+
+// MARK: - Lightweight Toast Bubble
+
+final class ToastBubbleView: NSView {
+    var titleText: String = "" { didSet { needsDisplay = true } }
+    var subtitleText: String = "" { didSet { needsDisplay = true } }
+    var isAttention: Bool = false { didSet { needsDisplay = true } }
+    var variant: Int = 0 { didSet { needsDisplay = true } }
+    var onClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseUp(with event: NSEvent) { onClick?() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let card = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: card, xRadius: 14, yRadius: 14)
+        NSColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 0.95).setFill()
+        path.fill()
+        let borderColor = isAttention
+            ? NSColor(red: 1.00, green: 0.76, blue: 0.24, alpha: 0.55)
+            : NSColor(red: 0.22, green: 0.86, blue: 0.54, alpha: 0.45)
+        borderColor.setStroke()
+        path.lineWidth = 1.2
+        path.stroke()
+
+        let iconRect = CGRect(x: 10, y: bounds.midY - 12, width: 24, height: 24)
+        BuddyArt.draw(ctx, variant: variant, in: iconRect, mood: isAttention ? .attention : .done, t: 0)
+
+        let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let subFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        let titleColor = isAttention
+            ? NSColor(red: 1.00, green: 0.88, blue: 0.48, alpha: 1)
+            : NSColor(red: 0.46, green: 0.94, blue: 0.68, alpha: 1)
+        let subColor = NSColor.white.withAlphaComponent(0.75)
+
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+
+        let textX: CGFloat = 40
+        let textW = bounds.width - textX - 12
+        if subtitleText.isEmpty {
+            let tAttr: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para]
+            NSString(string: titleText).draw(in: NSRect(x: textX, y: bounds.midY - 8, width: textW, height: 18), withAttributes: tAttr)
+        } else {
+            let tAttr: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para]
+            let sAttr: [NSAttributedString.Key: Any] = [.font: subFont, .foregroundColor: subColor, .paragraphStyle: para]
+            NSString(string: titleText).draw(in: NSRect(x: textX, y: bounds.midY + 1, width: textW, height: 16), withAttributes: tAttr)
+            NSString(string: subtitleText).draw(in: NSRect(x: textX, y: bounds.midY - 14, width: textW, height: 15), withAttributes: sAttr)
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var window: NSWindow!
+    private var indicatorWindow: NSWindow!
+    private var toastWindow: NSWindow!
+    private let toastView = ToastBubbleView()
+    private var toastDismissTimer: Timer?
+    private let notchView = NotchView()
+    private let indicatorView = IndicatorView()
+    private let scanner = SessionScanner()
+    private let discovery = ProcessDiscovery()
+    private let scanQueue = DispatchQueue(label: "agent-notch.scan", qos: .utility)
+    private var missCounts: [String: Int] = [:]
+    private let listController = SessionListController()
+    private var statusItem: NSStatusItem?
+    private var placementMenuItems: [PlacementMode: NSMenuItem] = [:]
+    private var hoverMenuItem: NSMenuItem?
+    private var soundMenuItem: NSMenuItem?
+    private var autoHideMenuItem: NSMenuItem?
+
+    private var frame = 0
+    private var wasBusyIDs = Set<String>()
+    private var wasAttentionIDs = Set<String>()
+    private var doneSessions: [String: (kind: AgentKind, variant: Int)] = [:]
+    private var squad: [ActiveBuddy] = []
+    private var lastActivityAt: Date? = nil
+    private var isDeepHidden = false
+
+    private var expanded = false
+    private var hoverEnterAt: TimeInterval? = nil
+    private var hoverExitAt: TimeInterval? = nil
+    private var isDragging = false
+
+    private var placement: PlacementMode {
+        didSet {
+            UserDefaults.standard.set(placement.rawValue, forKey: "placementMode")
+            applyPlacement()
+        }
+    }
+    private var hoverEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(hoverEnabled, forKey: "hoverEnabled")
+            hoverMenuItem?.state = hoverEnabled ? .on : .off
+        }
+    }
+    private var soundEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(soundEnabled, forKey: "soundEnabled")
+            soundMenuItem?.state = soundEnabled ? .on : .off
+        }
+    }
+    private var autoHideEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoHideEnabled, forKey: "autoHideEnabled")
+            autoHideMenuItem?.state = autoHideEnabled ? .on : .off
+            updateVisibilityForInactivity()
+        }
+    }
+    private var floatingOrigin: CGPoint? {
+        didSet {
+            if let pt = floatingOrigin {
+                UserDefaults.standard.set(Double(pt.x), forKey: "floatingX")
+                UserDefaults.standard.set(Double(pt.y), forKey: "floatingY")
+            }
+        }
+    }
+
+    override init() {
+        let savedMode = UserDefaults.standard.string(forKey: "placementMode").flatMap(PlacementMode.init(rawValue:))
+        self.placement = savedMode ?? .leftEdge
+        self.hoverEnabled = (UserDefaults.standard.object(forKey: "hoverEnabled") as? Bool) ?? true
+        self.soundEnabled = (UserDefaults.standard.object(forKey: "soundEnabled") as? Bool) ?? true
+        self.autoHideEnabled = (UserDefaults.standard.object(forKey: "autoHideEnabled") as? Bool) ?? true
+        if UserDefaults.standard.object(forKey: "floatingX") != nil {
+            self.floatingOrigin = CGPoint(
+                x: UserDefaults.standard.double(forKey: "floatingX"),
+                y: UserDefaults.standard.double(forKey: "floatingY")
+            )
+        }
+        super.init()
+    }
+
+    // Geometry
+    private var screen: NSScreen { NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.main! }
+    private var notchWidth: CGFloat {
+        let s = screen
+        if #available(macOS 12.0, *), s.safeAreaInsets.top > 0,
+           let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea {
+            return s.frame.width - left.width - right.width
+        }
+        return 180
+    }
+    private var barHeight: CGFloat {
+        if #available(macOS 12.0, *), screen.safeAreaInsets.top > 0 { return screen.safeAreaInsets.top }
+        return 30
+    }
+    private let expandedWidth: CGFloat = 468
+
+    private var indicatorScreenRect: NSRect {
+        let s = screen.frame
+        let count = max(1, min(6, squad.count))
+        switch placement {
+        case .notch:
+            // Seamless black wing extending smoothly from the physical notch
+            let wingW = CGFloat(count) * 26 + 14
+            let totalW = notchWidth + wingW * 2
+            return NSRect(x: s.midX - totalW / 2, y: s.maxY - barHeight, width: totalW, height: barHeight)
+        case .leftEdge:
+            let w: CGFloat = 40
+            let h = CGFloat(count) * 34 + 16
+            return NSRect(x: s.minX, y: s.midY - h / 2, width: w, height: h)
+        case .rightEdge:
+            let w: CGFloat = 40
+            let h = CGFloat(count) * 34 + 16
+            return NSRect(x: s.maxX - w, y: s.midY - h / 2, width: w, height: h)
+        case .floating:
+            let w = CGFloat(count) * 28 + 16
+            let h: CGFloat = 36
+            let def = CGPoint(x: s.maxX - w - 28, y: s.minY + 90)
+            let orig = floatingOrigin ?? def
+            let clampedX = max(s.minX + 8, min(s.maxX - w - 8, orig.x))
+            let clampedY = max(s.minY + 8, min(s.maxY - h - barHeight - 8, orig.y))
+            return NSRect(x: clampedX, y: clampedY, width: w, height: h)
+        }
+    }
+
+    private var hoverTriggerRect: NSRect {
+        indicatorScreenRect.insetBy(dx: -4, dy: -4)
+    }
+
+    private func collapsedFrame() -> NSRect {
+        let s = screen.frame
+        return NSRect(x: s.minX, y: s.maxY - barHeight, width: 1, height: 1)
+    }
+
+    private func expandedFrame() -> NSRect {
+        let s = screen.frame
+        let w = expandedWidth
+        let h = 8 + max(64, listController.contentHeight) + 12
+        let ind = indicatorScreenRect
+        switch placement {
+        case .notch:
+            return NSRect(x: s.midX - w / 2, y: ind.minY - h - 6, width: w, height: h)
+        case .leftEdge:
+            let x = ind.maxX + 8
+            let y = max(s.minY + 12, min(s.maxY - barHeight - h - 12, ind.midY - h / 2))
+            return NSRect(x: x, y: y, width: w, height: h)
+        case .rightEdge:
+            let x = ind.minX - w - 8
+            let y = max(s.minY + 12, min(s.maxY - barHeight - h - 12, ind.midY - h / 2))
+            return NSRect(x: x, y: y, width: w, height: h)
+        case .floating:
+            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.midX - w / 2))
+            let aboveY = ind.maxY + 8
+            let belowY = ind.minY - h - 8
+            let y = (belowY >= s.minY + 12) ? belowY : min(s.maxY - barHeight - h - 12, aboveY)
+            return NSRect(x: x, y: y, width: w, height: h)
+        }
+    }
+
+    private func applyPlacement() {
+        setExpanded(false)
+        notchView.placement = placement
+        indicatorView.placement = placement
+        indicatorWindow.ignoresMouseEvents = (placement != .floating)
+        indicatorWindow.setFrame(indicatorScreenRect, display: true)
+        indicatorWindow.orderFrontRegardless()
+        for (mode, item) in placementMenuItems {
+            item.state = (mode == placement) ? .on : .off
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        window = NSWindow(contentRect: collapsedFrame(), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        window.ignoresMouseEvents = true
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = notchView
+        notchView.wantsLayer = true
+        notchView.barHeight = barHeight
+        notchView.placement = placement
+
+        indicatorWindow = NSPanel(contentRect: indicatorScreenRect,
+                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        indicatorWindow.isOpaque = false
+        indicatorWindow.backgroundColor = .clear
+        indicatorWindow.hasShadow = false
+        indicatorWindow.level = .statusBar
+        indicatorWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        indicatorWindow.ignoresMouseEvents = (placement != .floating)
+        indicatorWindow.contentView = indicatorView
+        indicatorView.placement = placement
+
+        // Lightweight toast notification window (appears next to buddy on Done / Needs Decision)
+        toastWindow = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 256, height: 48),
+                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        toastWindow.isOpaque = false
+        toastWindow.backgroundColor = .clear
+        toastWindow.hasShadow = true
+        toastWindow.level = .statusBar
+        toastWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        toastWindow.contentView = toastView
+        toastView.onClick = { [weak self] in
+            self?.hideToast()
+            self?.focusOrca()
+        }
+
+        indicatorView.onDragMoved = { [weak self] newOrigin in
+            guard let self else { return }
+            self.isDragging = true
+            self.setExpanded(false)
+            self.floatingOrigin = newOrigin
+            self.indicatorWindow.setFrame(self.indicatorScreenRect, display: true)
+        }
+        indicatorView.onDragEnded = { [weak self] in
+            self?.isDragging = false
+        }
+        indicatorView.onClick = { [weak self] in
+            guard let self else { return }
+            self.setExpanded(!self.expanded)
+        }
+
+        listController.onLayoutChange = { [weak self] in
+            guard let self, self.expanded else { return }
+            self.window.setFrame(self.expandedFrame(), display: true)
+        }
+        notchView.onCollapse = { [weak self] in
+            guard let self, self.expanded else { return }
+            self.setExpanded(false)
+        }
+
+        var lastToggle = ProcessInfo.processInfo.systemUptime
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
+            guard let self else { return }
+            let loc = NSEvent.mouseLocation
+            let now = ProcessInfo.processInfo.systemUptime
+            if !self.expanded {
+                if self.placement != .floating,
+                   self.indicatorScreenRect.insetBy(dx: -2, dy: 0).contains(loc),
+                   now - lastToggle > 0.15 {
+                    lastToggle = now
+                    self.setExpanded(true)
+                }
+            } else if !self.window.frame.contains(loc) && !self.indicatorScreenRect.contains(loc) {
+                self.setExpanded(false)
+            }
+        }
+        window.orderFrontRegardless()
+        indicatorWindow.orderFrontRegardless()
+
+        // Clean native macOS monochrome template icon (auto white on dark menu bar, black on light)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let img = NSImage(systemSymbolName: "pawprint.fill", accessibilityDescription: "Orca Agent Notch") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            let styled = img.withSymbolConfiguration(cfg) ?? img
+            styled.isTemplate = true
+            item.button?.image = styled
+            item.button?.imagePosition = .imageOnly
+        } else {
+            item.button?.title = "●"
+        }
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "展开 / 收起面板", action: #selector(togglePanelFromMenu), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "切换到 Orca", action: #selector(focusOrca), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+
+        let header = NSMenuItem(title: "小人显示位置", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        let modes: [(PlacementMode, String)] = [
+            (.leftEdge, "屏幕左侧边缘 · 贴边探头 (推荐)"),
+            (.rightEdge, "屏幕右侧边缘 · 贴边探头"),
+            (.notch, "刘海黑翼融合 (Peeko 同款)"),
+            (.floating, "自由悬浮 · 可直接拖动"),
+        ]
+        for (mode, title) in modes {
+            let mi = NSMenuItem(title: title, action: #selector(selectPlacement(_:)), keyEquivalent: "")
+            mi.representedObject = mode.rawValue
+            mi.state = (mode == placement) ? .on : .off
+            menu.addItem(mi)
+            placementMenuItems[mode] = mi
+        }
+        menu.addItem(NSMenuItem(title: "重置悬浮位置", action: #selector(resetFloating), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+
+        let hov = NSMenuItem(title: "鼠标移入自动展开面板", action: #selector(toggleHover), keyEquivalent: "")
+        hov.state = hoverEnabled ? .on : .off
+        menu.addItem(hov)
+        self.hoverMenuItem = hov
+
+        let snd = NSMenuItem(title: "完成 / 等决断提示音", action: #selector(toggleSound), keyEquivalent: "")
+        snd.state = soundEnabled ? .on : .off
+        menu.addItem(snd)
+        self.soundMenuItem = snd
+
+        let ah = NSMenuItem(title: "30 分钟无活动自动隐藏小人", action: #selector(toggleAutoHide), keyEquivalent: "")
+        ah.state = autoHideEnabled ? .on : .off
+        menu.addItem(ah)
+        self.autoHideMenuItem = ah
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "退出 Orca Agent Notch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        item.menu = menu
+        self.statusItem = item
+
+        // Revisiting Orca or the terminal acknowledges finished agents — green check clears
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let ackApps = [
+                "com.stablyai.orca",
+                "com.openai.codex", "com.openai.chat",
+                "com.google.antigravity", "com.google.antigravity.ide",
+                "com.mitchellh.ghostty", "com.apple.Terminal", "com.googlecode.iterm2",
+                "net.kovidgoyal.kitty", "dev.warp.Warp-Stable", "io.alacritty"
+            ]
+            if ackApps.contains(app.bundleIdentifier ?? "") {
+                if !self.doneSessions.isEmpty {
+                    self.doneSessions.removeAll()
+                    self.rebuildSquad(from: self.listController.sessions)
+                }
+            }
+        }
+
+        let sig = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        sig.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.setExpanded(!self.expanded)
+        }
+        sig.resume()
+        signal(SIGUSR1, SIG_IGN)
+        self.sigSource = sig
+
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
+        rescan()
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.rescan() }
+    }
+
+    @objc private func selectPlacement(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = PlacementMode(rawValue: raw) else { return }
+        placement = mode
+    }
+
+    @objc private func resetFloating() {
+        floatingOrigin = nil
+        placement = .floating
+    }
+
+    @objc private func toggleHover() {
+        hoverEnabled.toggle()
+    }
+
+    @objc private func toggleSound() {
+        soundEnabled.toggle()
+    }
+
+    @objc private func toggleAutoHide() {
+        autoHideEnabled.toggle()
+    }
+
+    private var isOrcaFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.stablyai.orca"
+    }
+
+    private func showToast(title: String, subtitle: String, variant: Int, isAttention: Bool) {
+        // Anti-disturb: if user is already looking at Orca, skip non-urgent Done toast
+        if !isAttention && isOrcaFrontmost { return }
+
+        toastDismissTimer?.invalidate()
+        toastView.titleText = title
+        toastView.subtitleText = subtitle
+        toastView.variant = variant
+        toastView.isAttention = isAttention
+
+        let s = screen.frame
+        let w: CGFloat = 264, h: CGFloat = 48
+        let ind = indicatorScreenRect
+        let frame: NSRect
+        switch placement {
+        case .leftEdge:
+            frame = NSRect(x: ind.maxX + 10, y: ind.midY - h / 2, width: w, height: h)
+        case .rightEdge:
+            frame = NSRect(x: ind.minX - w - 10, y: ind.midY - h / 2, width: w, height: h)
+        case .notch:
+            frame = NSRect(x: s.midX - w / 2, y: ind.minY - h - 8, width: w, height: h)
+        case .floating:
+            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.midX - w / 2))
+            let y = (ind.minY - h - 8 >= s.minY + 12) ? (ind.minY - h - 8) : (ind.maxY + 8)
+            frame = NSRect(x: x, y: y, width: w, height: h)
+        }
+        toastWindow.setFrame(frame, display: true)
+        toastWindow.orderFrontRegardless()
+
+        if soundEnabled && !isOrcaFrontmost {
+            let soundName = isAttention ? NSSound.Name("Glass") : NSSound.Name("Tink")
+            if let snd = NSSound(named: soundName) {
+                snd.volume = 0.45
+                snd.play()
+            }
+        }
+
+        let duration: TimeInterval = isAttention ? 7.0 : 3.8
+        toastDismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            self?.hideToast()
+        }
+    }
+
+    private func hideToast() {
+        toastDismissTimer?.invalidate()
+        toastDismissTimer = nil
+        toastWindow.orderOut(nil)
+    }
+
+    private func updateVisibilityForInactivity() {
+        if !squad.isEmpty || expanded || !autoHideEnabled {
+            if isDeepHidden {
+                isDeepHidden = false
+                indicatorWindow.orderFrontRegardless()
+            }
+            return
+        }
+        let idleSeconds = lastActivityAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        let shouldHide = idleSeconds > 30 * 60
+        if shouldHide && !isDeepHidden {
+            isDeepHidden = true
+            indicatorWindow.orderOut(nil)
+        } else if !shouldHide && isDeepHidden {
+            isDeepHidden = false
+            indicatorWindow.orderFrontRegardless()
+        }
+    }
+
+    @objc private func togglePanelFromMenu() {
+        setExpanded(!expanded)
+    }
+
+    @objc private func focusOrca() {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.stablyai.orca").first {
+            app.activate()
+        }
+    }
+
+    private func setExpanded(_ on: Bool) {
+        guard expanded != on else { return }
+        expanded = on
+        let listView = listController.view
+        if on {
+            notchView.expanded = true
+            listView.translatesAutoresizingMaskIntoConstraints = false
+            listView.alphaValue = 1
+            notchView.addSubview(listView)
+            NSLayoutConstraint.activate([
+                listView.topAnchor.constraint(equalTo: notchView.topAnchor, constant: 6),
+                listView.leadingAnchor.constraint(equalTo: notchView.leadingAnchor, constant: 8),
+                listView.trailingAnchor.constraint(equalTo: notchView.trailingAnchor, constant: -8),
+            ])
+        }
+        if on {
+            window.ignoresMouseEvents = false
+            window.setFrame(expandedFrame(), display: true)
+            animatePanelLayer(open: true)
+        } else {
+            indicatorWindow.orderFrontRegardless()
+            window.ignoresMouseEvents = true
+            animatePanelLayer(open: false) { [weak self] in
+                guard let self, !self.expanded else { return }
+                self.notchView.expanded = false
+                listView.removeFromSuperview()
+                self.window.setFrame(self.collapsedFrame(), display: true)
+                self.indicatorWindow.orderFrontRegardless()
+            }
+        }
+    }
+
+    private var animating = false
+    private var sigSource: DispatchSourceSignal?
+
+    private func animatePanelLayer(open: Bool, completion: (() -> Void)? = nil) {
+        guard let layer = notchView.layer else { completion?(); return }
+        let b = notchView.bounds
+        let anchor: CGPoint = (placement == .notch) ? CGPoint(x: 0.5, y: 1) : CGPoint(x: 0.5, y: 0.5)
+        layer.anchorPoint = anchor
+        layer.position = CGPoint(x: b.minX + b.width * anchor.x, y: b.minY + b.height * anchor.y)
+        let small = (placement == .notch)
+            ? CATransform3DMakeScale(0.25, 0.06, 1)
+            : CATransform3DMakeScale(0.92, 0.92, 1)
+        let from = open ? small : CATransform3DIdentity
+        let to = open ? CATransform3DIdentity : small
+        animating = true
+        layer.transform = to
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            self?.animating = false
+            if !open { layer.transform = CATransform3DIdentity }
+            completion?()
+        }
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: from)
+        anim.toValue = NSValue(caTransform3D: to)
+        anim.duration = 0.18
+        anim.timingFunction = CAMediaTimingFunction(name: open ? .easeOut : .easeIn)
+        layer.add(anim, forKey: anim.keyPath)
+        CATransaction.commit()
+    }
+
+    private func rebuildSquad(from sessions: [AgentSession]) {
+        var newBusyIDs = Set<String>()
+        var newAttentionIDs = Set<String>()
+        var nextSquad: [ActiveBuddy] = []
+        var usedVariants = Set<Int>()
+
+        // Track most recent activity across all sessions for 30-minute auto-hide
+        if let latest = sessions.map(\.effectiveLastModified).max() {
+            if let cur = lastActivityAt { lastActivityAt = max(cur, latest) } else { lastActivityAt = latest }
+        }
+
+        // 1. Needs Decision / Attention (highest priority!)
+        for s in sessions where s.anyAttention {
+            newAttentionIDs.insert(s.id)
+            newBusyIDs.insert(s.id)
+            doneSessions.removeValue(forKey: s.id)
+            var v = BuddyArt.variant(for: s.id)
+            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) { v = alt }
+            usedVariants.insert(v)
+            nextSquad.append(ActiveBuddy(id: s.id, kind: s.kind, variant: v, mood: .attention))
+            lastActivityAt = Date()
+            if !wasAttentionIDs.contains(s.id) {
+                showToast(
+                    title: "\(s.kind.rawValue) 等你决断",
+                    subtitle: s.prompt.isEmpty ? "点击切换到 Orca 处理" : s.prompt,
+                    variant: v,
+                    isAttention: true
+                )
+            }
+        }
+
+        // 2. Actively Working sessions
+        for s in sessions where s.anyBusy && !newAttentionIDs.contains(s.id) {
+            newBusyIDs.insert(s.id)
+            doneSessions.removeValue(forKey: s.id)
+            var v = BuddyArt.variant(for: s.id)
+            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) { v = alt }
+            usedVariants.insert(v)
+            nextSquad.append(ActiveBuddy(id: s.id, kind: s.kind, variant: v, mood: .working))
+            lastActivityAt = Date()
+        }
+
+        // 3. Sessions that just transitioned from busy -> finished show happy done badge + toast
+        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        for oldID in wasBusyIDs where !newBusyIDs.contains(oldID) {
+            if let s = byID[oldID] {
+                let v = BuddyArt.variant(for: oldID)
+                doneSessions[oldID] = (s.kind, v)
+                lastActivityAt = Date()
+                showToast(
+                    title: "\(s.kind.rawValue) 已完成回复",
+                    subtitle: s.prompt.isEmpty ? "点击切换到 Orca 查看" : s.prompt,
+                    variant: v,
+                    isAttention: false
+                )
+            }
+        }
+        for (id, info) in doneSessions {
+            if nextSquad.count >= 6 { break }
+            var v = info.variant
+            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) { v = alt }
+            usedVariants.insert(v)
+            nextSquad.append(ActiveBuddy(id: id, kind: info.kind, variant: v, mood: .done))
+        }
+
+        wasBusyIDs = newBusyIDs
+        wasAttentionIDs = newAttentionIDs
+        squad = nextSquad
+        indicatorView.squad = nextSquad
+        updateVisibilityForInactivity()
+        if !isDragging && !isDeepHidden {
+            let r = indicatorScreenRect
+            if indicatorWindow.frame != r {
+                indicatorWindow.setFrame(r, display: true)
+            }
+        }
+    }
+
+    private func rescan() {
+        scanQueue.async { [weak self] in
+            guard let self else { return }
+            var seen = Set<String>()
+            var cwdIndex: [String: Int] = [:]
+            for snap in self.discovery.liveTranscripts() {
+                if let path = snap.transcriptPath {
+                    seen.insert(path)
+                } else if snap.kind == .claude, let cwd = snap.cwd {
+                    let encoded = cwd.replacingOccurrences(of: "/", with: "-")
+                    let i = cwdIndex[encoded, default: 0]
+                    cwdIndex[encoded] = i + 1
+                    seen.insert("cwd#\(encoded)#\(i)")
+                }
+            }
+            for p in seen { self.missCounts[p] = 0 }
+            for (p, n) in self.missCounts where !seen.contains(p) {
+                if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
+            }
+            var live = Set<String>()
+            var cwdCounts: [String: Int] = [:]
+            for key in self.missCounts.keys {
+                if key.hasPrefix("cwd#") {
+                    let encoded = String(key.dropFirst(4).split(separator: "#")[0])
+                    cwdCounts[encoded, default: 0] += 1
+                } else {
+                    live.insert(key)
+                }
+            }
+            let result = self.scanner.scan(live: live, claudeCwdCounts: cwdCounts)
+            DispatchQueue.main.async {
+                self.listController.sessions = result
+                self.rebuildSquad(from: result)
+                if !self.expanded, !self.animating {
+                    if self.window.frame != self.collapsedFrame() {
+                        self.window.setFrame(self.collapsedFrame(), display: true)
+                    }
+                }
+                self.render()
+            }
+        }
+    }
+
+    private func tick() {
+        frame += 1
+        let loc = NSEvent.mouseLocation
+
+        // Smooth edge peek-out animation for left/right edge modes (2/3 peeking -> full body on hover)
+        if placement == .leftEdge || placement == .rightEdge {
+            let nearEdge = indicatorScreenRect.insetBy(dx: -8, dy: -8).contains(loc) || expanded
+            let target: CGFloat = nearEdge ? 1.0 : 0.0
+            let cur = indicatorView.edgeReveal
+            if abs(target - cur) > 0.005 {
+                indicatorView.edgeReveal = cur + (target - cur) * 0.28
+            } else if cur != target {
+                indicatorView.edgeReveal = target
+            }
+        } else if indicatorView.edgeReveal != 1.0 {
+            indicatorView.edgeReveal = 1.0
+        }
+
+        // Intentional hover-to-open (skip when deep-hidden after 30m inactivity)
+        if hoverEnabled, !animating, !isDragging, !isDeepHidden {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !expanded {
+                if hoverTriggerRect.contains(loc) {
+                    if let enterAt = hoverEnterAt {
+                        if now - enterAt > 0.22 {
+                            hoverEnterAt = nil
+                            hoverExitAt = nil
+                            setExpanded(true)
+                        }
+                    } else {
+                        hoverEnterAt = now
+                    }
+                } else {
+                    hoverEnterAt = nil
+                }
+            } else {
+                hoverEnterAt = nil
+                let keepOpenRect = window.frame.insetBy(dx: -14, dy: -14)
+                if keepOpenRect.contains(loc) || hoverTriggerRect.contains(loc) {
+                    hoverExitAt = nil
+                } else {
+                    if let exitAt = hoverExitAt {
+                        if now - exitAt > 0.35 {
+                            hoverExitAt = nil
+                            setExpanded(false)
+                        }
+                    } else {
+                        hoverExitAt = now
+                    }
+                }
+            }
+        }
+        render()
+    }
+
+    private func render() {
+        indicatorView.t = CGFloat(frame) * 0.05
+    }
+}
+
+// Debug: `./AgentNotch --scan` prints one discovery + scan cycle and exits.
+if CommandLine.arguments.contains("--scan") {
+    let snaps = ProcessDiscovery().liveTranscripts()
+    print("== process discovery ==")
+    for s in snaps { print("\(s.kind.rawValue): path=\(s.transcriptPath ?? "nil") cwd=\(s.cwd ?? "nil")") }
+    var live = Set<String>()
+    var cwdCounts: [String: Int] = [:]
+    for s in snaps {
+        if let p = s.transcriptPath { live.insert(p) }
+        else if s.kind == .claude, let c = s.cwd { cwdCounts[c.replacingOccurrences(of: "/", with: "-"), default: 0] += 1 }
+    }
+    print("== sessions ==")
+    for s in SessionScanner().scan(live: live, claudeCwdCounts: cwdCounts) {
+        print("\(s.kind.rawValue) [\(s.title)] live=\(s.isLive) busy=\(s.isBusy) mtime=\(-s.lastModified.timeIntervalSinceNow)s kids=\(s.children.count)")
+    }
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

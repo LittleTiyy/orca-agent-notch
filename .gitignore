@@ -1,0 +1,5 @@
+AgentNotch
+OrcaAgentNotch
+OrcaAgentNotch.app/
+*.o
+.DS_Store
