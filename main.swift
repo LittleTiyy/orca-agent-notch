@@ -1055,9 +1055,32 @@ final class SessionListController: NSViewController {
     private let stack = NSStackView()
     private var icons: [BuddyIconView] = []
     private var animTimer: Timer?
+    private var isPanelVisible = false
     private var expandedIDs = Set<String>()
     private var lastFingerprint = ""
     private let rowWidth: CGFloat = 436
+
+    func setPanelVisible(_ visible: Bool) {
+        isPanelVisible = visible
+        if visible {
+            startAnimTimerIfNeeded()
+        } else {
+            animTimer?.invalidate()
+            animTimer = nil
+        }
+    }
+
+    private func startAnimTimerIfNeeded() {
+        guard isPanelVisible, animTimer == nil else { return }
+        let hasAnimated = icons.contains { $0.mood == .working || $0.mood == .attention }
+        guard hasAnimated else { return }
+        animTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+            guard let self, self.isPanelVisible else { return }
+            for icon in self.icons where icon.mood == .working || icon.mood == .attention {
+                icon.t += 0.06
+            }
+        }
+    }
 
     private func makeFingerprint(_ list: [AgentSession]) -> String {
         list.prefix(6).map { s in
@@ -1117,11 +1140,10 @@ final class SessionListController: NSViewController {
                 }
             }
         }
-        if animTimer == nil {
-            animTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                for icon in self.icons { icon.t += 0.05 }
-            }
+        if isPanelVisible {
+            animTimer?.invalidate()
+            animTimer = nil
+            startAnimTimerIfNeeded()
         }
     }
 
@@ -1517,7 +1539,8 @@ final class ToastBubbleView: NSView {
     var onClick: (() -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseUp(with event: NSEvent) { onClick?() }
+    override func mouseDown(with event: NSEvent) { onClick?() }
+    override func mouseUp(with event: NSEvent) { }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -1566,7 +1589,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var indicatorWindow: NSWindow!
     private var toastWindow: NSWindow!
     private let toastView = ToastBubbleView()
-    private var toastDismissTimer: Timer?
+    private var toastDismissWork: DispatchWorkItem?
+    private var lastToastAt: [String: Date] = [:]
     private let notchView = NotchView()
     private let indicatorView = IndicatorView()
     private let scanner = SessionScanner()
@@ -1579,6 +1603,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hoverMenuItem: NSMenuItem?
     private var soundMenuItem: NSMenuItem?
     private var autoHideMenuItem: NSMenuItem?
+
+    private var tickTimer: Timer?
+    private var tickInterval: TimeInterval = 0.20
+    private var orcaWatcher: DispatchSourceFileSystemObject?
+    private var orcaWatchFD: Int32 = -1
+    private var orcaDebounceWork: DispatchWorkItem?
+    private var fullScanCounter = 0
+    private var cachedLive: Set<String> = []
+    private var cachedCwdCounts: [String: Int] = [:]
 
     private var frame = 0
     private var wasBusyIDs = Set<String>()
@@ -1802,6 +1835,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let loc = NSEvent.mouseLocation
             let now = ProcessInfo.processInfo.systemUptime
+            if self.toastWindow.isVisible, self.toastWindow.frame.contains(loc) {
+                self.hideToast()
+                self.focusOrca()
+                return
+            }
             if !self.expanded {
                 if self.placement != .floating,
                    self.indicatorScreenRect.insetBy(dx: -2, dy: 0).contains(loc),
@@ -1886,6 +1924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "net.kovidgoyal.kitty", "dev.warp.Warp-Stable", "io.alacritty"
             ]
             if ackApps.contains(app.bundleIdentifier ?? "") {
+                self.hideToast()
                 if !self.doneSessions.isEmpty {
                     self.doneSessions.removeAll()
                     self.rebuildSquad(from: self.listController.sessions)
@@ -1902,9 +1941,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         signal(SIGUSR1, SIG_IGN)
         self.sigSource = sig
 
-        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
-        rescan()
-        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.rescan() }
+        setTickInterval(0.20)
+        startOrcaWatcher()
+        rescan(includeProcesses: true)
+        // Low-frequency 8s fallback poll for CLI/desktop agents; Orca itself is event-driven via kqueue!
+        Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+            self?.rescan(includeProcesses: true)
+        }
+    }
+
+    private func setTickInterval(_ interval: TimeInterval) {
+        if abs(tickInterval - interval) < 0.001, tickTimer != nil { return }
+        tickInterval = interval
+        tickTimer?.invalidate()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+    }
+
+    /// Watches Orca's SQLite WAL file via macOS kqueue so Orca state changes wake us immediately with zero polling.
+    private func startOrcaWatcher() {
+        stopOrcaWatcher()
+        let base = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/orca")
+        let walPath = base.appendingPathComponent("agent-session-domain.db-wal").path
+        let dbPath = base.appendingPathComponent("agent-session-domain.db").path
+        let targetPath = FileManager.default.fileExists(atPath: walPath) ? walPath : dbPath
+        let fd = open(targetPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+        orcaWatchFD = fd
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete],
+            queue: scanQueue
+        )
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let flags = src.data
+            if flags.contains(.rename) || flags.contains(.delete) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.startOrcaWatcher()
+                }
+            }
+            self.orcaDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.rescan(includeProcesses: false)
+            }
+            self.orcaDebounceWork = work
+            self.scanQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+        src.setCancelHandler { [fd] in close(fd) }
+        src.resume()
+        orcaWatcher = src
+    }
+
+    private func stopOrcaWatcher() {
+        orcaWatcher?.cancel()
+        orcaWatcher = nil
+        orcaWatchFD = -1
     }
 
     @objc private func selectPlacement(_ sender: NSMenuItem) {
@@ -1934,11 +2028,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.stablyai.orca"
     }
 
-    private func showToast(title: String, subtitle: String, variant: Int, isAttention: Bool) {
+    private func showToast(sessionID: String, title: String, subtitle: String, variant: Int, isAttention: Bool) {
         // Anti-disturb: if user is already looking at Orca, skip non-urgent Done toast
         if !isAttention && isOrcaFrontmost { return }
+        // Per-session cooldown (15s) so the same session never spams or keeps the toast stuck
+        let now = Date()
+        if let prev = lastToastAt[sessionID], now.timeIntervalSince(prev) < 15 { return }
+        lastToastAt[sessionID] = now
 
-        toastDismissTimer?.invalidate()
+        toastDismissWork?.cancel()
         toastView.titleText = title
         toastView.subtitleText = subtitle
         toastView.variant = variant
@@ -1971,15 +2069,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let duration: TimeInterval = isAttention ? 7.0 : 3.8
-        toastDismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            self?.hideToast()
-        }
+        let duration: TimeInterval = isAttention ? 6.0 : 3.5
+        let work = DispatchWorkItem { [weak self] in self?.hideToast() }
+        toastDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     private func hideToast() {
-        toastDismissTimer?.invalidate()
-        toastDismissTimer = nil
+        toastDismissWork?.cancel()
+        toastDismissWork = nil
         toastWindow.orderOut(nil)
     }
 
@@ -2014,6 +2112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setExpanded(_ on: Bool) {
         guard expanded != on else { return }
+        if on { hideToast() }
         expanded = on
         let listView = listController.view
         if on {
@@ -2028,10 +2127,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ])
         }
         if on {
+            listController.setPanelVisible(true)
             window.ignoresMouseEvents = false
             window.setFrame(expandedFrame(), display: true)
             animatePanelLayer(open: true)
         } else {
+            listController.setPanelVisible(false)
             indicatorWindow.orderFrontRegardless()
             window.ignoresMouseEvents = true
             animatePanelLayer(open: false) { [weak self] in
@@ -2098,6 +2199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastActivityAt = Date()
             if !wasAttentionIDs.contains(s.id) {
                 showToast(
+                    sessionID: s.id,
                     title: "\(s.kind.rawValue) 等你决断",
                     subtitle: s.prompt.isEmpty ? "点击切换到 Orca 处理" : s.prompt,
                     variant: v,
@@ -2125,6 +2227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 doneSessions[oldID] = (s.kind, v)
                 lastActivityAt = Date()
                 showToast(
+                    sessionID: oldID,
                     title: "\(s.kind.rawValue) 已完成回复",
                     subtitle: s.prompt.isEmpty ? "点击切换到 Orca 查看" : s.prompt,
                     variant: v,
@@ -2153,36 +2256,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func rescan() {
+    private func rescan(includeProcesses: Bool) {
         scanQueue.async { [weak self] in
             guard let self else { return }
-            var seen = Set<String>()
-            var cwdIndex: [String: Int] = [:]
-            for snap in self.discovery.liveTranscripts() {
-                if let path = snap.transcriptPath {
-                    seen.insert(path)
-                } else if snap.kind == .claude, let cwd = snap.cwd {
-                    let encoded = cwd.replacingOccurrences(of: "/", with: "-")
-                    let i = cwdIndex[encoded, default: 0]
-                    cwdIndex[encoded] = i + 1
-                    seen.insert("cwd#\(encoded)#\(i)")
+            if includeProcesses {
+                var seen = Set<String>()
+                var cwdIndex: [String: Int] = [:]
+                for snap in self.discovery.liveTranscripts() {
+                    if let path = snap.transcriptPath {
+                        seen.insert(path)
+                    } else if snap.kind == .claude, let cwd = snap.cwd {
+                        let encoded = cwd.replacingOccurrences(of: "/", with: "-")
+                        let i = cwdIndex[encoded, default: 0]
+                        cwdIndex[encoded] = i + 1
+                        seen.insert("cwd#\(encoded)#\(i)")
+                    }
                 }
-            }
-            for p in seen { self.missCounts[p] = 0 }
-            for (p, n) in self.missCounts where !seen.contains(p) {
-                if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
-            }
-            var live = Set<String>()
-            var cwdCounts: [String: Int] = [:]
-            for key in self.missCounts.keys {
-                if key.hasPrefix("cwd#") {
-                    let encoded = String(key.dropFirst(4).split(separator: "#")[0])
-                    cwdCounts[encoded, default: 0] += 1
-                } else {
-                    live.insert(key)
+                for p in seen { self.missCounts[p] = 0 }
+                for (p, n) in self.missCounts where !seen.contains(p) {
+                    if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
                 }
+                var live = Set<String>()
+                var cwdCounts: [String: Int] = [:]
+                for key in self.missCounts.keys {
+                    if key.hasPrefix("cwd#") {
+                        let encoded = String(key.dropFirst(4).split(separator: "#")[0])
+                        cwdCounts[encoded, default: 0] += 1
+                    } else {
+                        live.insert(key)
+                    }
+                }
+                self.cachedLive = live
+                self.cachedCwdCounts = cwdCounts
             }
-            let result = self.scanner.scan(live: live, claudeCwdCounts: cwdCounts)
+            let result = self.scanner.scan(live: self.cachedLive, claudeCwdCounts: self.cachedCwdCounts)
             DispatchQueue.main.async {
                 self.listController.sessions = result
                 self.rebuildSquad(from: result)
@@ -2191,24 +2298,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.window.setFrame(self.collapsedFrame(), display: true)
                     }
                 }
-                self.render()
+                self.updateTickCadence()
             }
         }
     }
 
+    private func updateTickCadence() {
+        let hasActiveAnim = !isDeepHidden && squad.contains { $0.mood == .working || $0.mood == .attention }
+        let edgeInMotion = (placement == .leftEdge || placement == .rightEdge)
+            && indicatorView.edgeReveal > 0.005 && indicatorView.edgeReveal < 0.995
+        if hasActiveAnim || edgeInMotion {
+            setTickInterval(0.06)   // ~16fps smooth animation only when moving
+        } else {
+            setTickInterval(0.20)   // 5Hz ultra-light hover check when idle/sleeping/hidden
+        }
+    }
+
     private func tick() {
-        frame += 1
         let loc = NSEvent.mouseLocation
+        var edgeMoved = false
 
         // Smooth edge peek-out animation for left/right edge modes (2/3 peeking -> full body on hover)
-        if placement == .leftEdge || placement == .rightEdge {
+        if !isDeepHidden && (placement == .leftEdge || placement == .rightEdge) {
             let nearEdge = indicatorScreenRect.insetBy(dx: -8, dy: -8).contains(loc) || expanded
             let target: CGFloat = nearEdge ? 1.0 : 0.0
             let cur = indicatorView.edgeReveal
             if abs(target - cur) > 0.005 {
                 indicatorView.edgeReveal = cur + (target - cur) * 0.28
+                edgeMoved = true
             } else if cur != target {
                 indicatorView.edgeReveal = target
+                edgeMoved = true
             }
         } else if indicatorView.edgeReveal != 1.0 {
             indicatorView.edgeReveal = 1.0
@@ -2248,11 +2368,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        render()
-    }
 
-    private func render() {
-        indicatorView.t = CGFloat(frame) * 0.05
+        // Only redraw indicatorView when a buddy is actually animating!
+        let hasActiveAnim = !isDeepHidden && squad.contains { $0.mood == .working || $0.mood == .attention }
+        if hasActiveAnim {
+            frame += 1
+            indicatorView.t = CGFloat(frame) * 0.06
+        }
+        if edgeMoved || hasActiveAnim {
+            setTickInterval(0.06)
+        } else {
+            setTickInterval(0.20)
+        }
     }
 }
 
