@@ -1403,9 +1403,9 @@ final class SessionListController: NSViewController {
             self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
         }
 
-        // Bottom "休息区" (Resting Area): horizontal row of resting buddies
+        // Bottom "休息区" (Resting Area): shown only in Active Only mode (Chat Feed already keeps full history)
         let restingSessions = sessions.filter { !shownInMainIDs.contains($0.id) && !$0.anyBusy && !$0.anyAttention }.prefix(4)
-        if !restingSessions.isEmpty {
+        if panelMode == .activeOnly && !restingSessions.isEmpty {
             let botSep = SubtleSeparator()
             botSep.translatesAutoresizingMaskIntoConstraints = false
             outerStack.addArrangedSubview(botSep)
