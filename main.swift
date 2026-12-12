@@ -300,7 +300,11 @@ final class SessionScanner {
           COALESCE(json_extract(r.record_json, '$.lease.ownerProcess.pid'), 0),
           COALESCE(r.adopted_native_id, ''),
           COALESCE(json_extract(r.record_json, '$.providerHandleChain[#-1].handle.resumeCursor'), ''),
-          COALESCE(c.last_activity_at, json_extract(r.record_json, '$.updatedAt'), 0),
+          COALESCE(
+            CASE WHEN c.derived_turn_item_id IS NOT NULL AND c.derived_turn_item_id != '' THEN c.last_activity_at END,
+            (SELECT CAST(MAX(ji.turn_completed_at) AS INTEGER) FROM journal_items ji WHERE ji.session_id = r.session_id AND ji.turn_completed_at > 0),
+            0
+          ),
           CASE WHEN c.derived_turn_item_id IS NOT NULL AND c.derived_turn_item_id != '' THEN 1 ELSE 0 END,
           CASE WHEN EXISTS (
             SELECT 1 FROM journal_items ji
@@ -357,6 +361,8 @@ final class SessionScanner {
             let needsDecision = sqlite3_column_int(stmt, 10) == 1
             let rawReply = colStr(11)
             let cleanReply = cleanMarkdownPreview(rawReply)
+            // Skip sessions that have never completed a turn and aren't currently busy
+            if tsMs == 0 && !isBusy { continue }
 
             let kind: AgentKind
             switch provider {
@@ -490,11 +496,16 @@ final class SessionScanner {
             if Date().timeIntervalSince(mtime) > 6 * 3600 { continue }
             let meta = codexMeta(of: f)
             let info = tailInfo(of: f)
+            // Use REAL last message timestamp (info.activity) instead of file mtime,
+            // so merely clicking/viewing an old Codex thread never marks it as active!
+            let realTime = info.activity ?? mtime
+            if Date().timeIntervalSince(realTime) > 6 * 3600 && !live.contains(f.path) { continue }
             var sess = AgentSession(id: f.path, kind: .codex, title: meta.title,
-                                    snippet: info.snippet, model: info.model, lastModified: mtime)
+                                    snippet: cleanMarkdownPreview(info.snippet), model: info.model, lastModified: realTime)
             sess.prompt = info.prompt
-            // Support both CLI Codex (open fd) and Codex Desktop (recent session writes without TTY)
-            sess.isLive = live.contains(f.path) || Date().timeIntervalSince(mtime) < 25
+            // Support both CLI Codex (open fd) and Codex Desktop (recent REAL message activity)
+            sess.isLive = live.contains(f.path) || (info.activity.map { Date().timeIntervalSince($0) < 25 } ?? false)
+            sess.lastActivity = info.activity
             sess.threadID = meta.id
             sess.parentID = meta.parentID
             sess.nickname = meta.nickname
@@ -566,12 +577,17 @@ final class SessionScanner {
                let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
                 if snippet.isEmpty, let s = extractText(obj) { snippet = s }
                 if prompt.isEmpty, let p = extractUserPrompt(obj) { prompt = p }
-                // "system" entries (away_summary, compaction notes…) are
-                // housekeeping, not activity
+                // "system" entries (away_summary, compaction notes, resume metadata…) are
+                // housekeeping, not real conversation turns
                 if activity == nil, let ty = obj["type"] as? String,
-                   ty == "user" || ty == "assistant",
                    let ts = obj["timestamp"] as? String {
-                    activity = Self.isoParser.date(from: ts)
+                    let isClaudeMsg = (ty == "user" || ty == "assistant")
+                    let pType = (obj["payload"] as? [String: Any])?["type"] as? String
+                    let isCodexMsg = (ty == "event_msg" && (pType == "user_message" || pType == "agent_message"))
+                        || (ty == "response_item" && pType == "message")
+                    if isClaudeMsg || isCodexMsg {
+                        activity = Self.isoParser.date(from: ts)
+                    }
                 }
             }
             if !snippet.isEmpty && !model.isEmpty && !prompt.isEmpty && activity != nil { break }
@@ -1296,12 +1312,15 @@ final class SessionListController: NSViewController {
             for s in restingSessions {
                 restViews.append(restingBuddyChip(for: s))
             }
+            let rSpacer = NSView()
+            rSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            restViews.append(rSpacer)
             let restRow = NSStackView(views: restViews)
             restRow.orientation = .horizontal
             restRow.alignment = .centerY
             restRow.spacing = 6
             restRow.translatesAutoresizingMaskIntoConstraints = false
-            restRow.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth).isActive = true
+            restRow.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
             stack.addArrangedSubview(restRow)
         }
 
@@ -1327,6 +1346,8 @@ final class SessionListController: NSViewController {
         mini.heightAnchor.constraint(equalToConstant: 16).isActive = true
 
         let text = label("\(s.kind.rawValue) · \(relative(s.lastModified))", size: 9.5, color: NSColor.white.withAlphaComponent(0.45), weight: .regular)
+        text.setContentHuggingPriority(.required, for: .horizontal)
+        text.setContentCompressionResistancePriority(.required, for: .horizontal)
         let chipStack = NSStackView(views: [mini, text])
         chipStack.orientation = .horizontal
         chipStack.alignment = .centerY
@@ -1335,6 +1356,8 @@ final class SessionListController: NSViewController {
         chipStack.wantsLayer = true
         chipStack.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.055).cgColor
         chipStack.layer?.cornerRadius = 10
+        chipStack.setContentHuggingPriority(.required, for: .horizontal)
+        chipStack.setContentCompressionResistancePriority(.required, for: .horizontal)
         return chipStack
     }
 
