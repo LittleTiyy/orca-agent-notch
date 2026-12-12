@@ -1247,7 +1247,7 @@ final class SessionListController: NSViewController {
 
         // Group chat header bar
         let activeCount = sessions.filter { $0.anyBusy || $0.anyAttention }.count
-        let roomTitle = label("Orca 小队群聊", size: 12, color: NSColor.white.withAlphaComponent(0.90), weight: .semibold)
+        let roomTitle = label("AI 小队群聊", size: 12, color: NSColor.white.withAlphaComponent(0.90), weight: .semibold)
         var headerLeftViews: [NSView] = [roomTitle]
         if activeCount > 0 {
             let dot = NSView()
