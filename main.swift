@@ -1378,17 +1378,58 @@ final class SessionListController: NSViewController {
         icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
         icons.append(icon)
 
-        // Tiny 9.5px sender signature ABOVE the bubble
-        let name = label(s.kind.rawValue, size: 9.5, color: bColor.withAlphaComponent(0.92), weight: .semibold)
-        let proj = s.title.isEmpty ? "" : "\(s.title) · "
-        let statusSuffix = isAttention ? "等你确认" : (isWorking ? "正在输入" : relative(s.lastModified))
-        let meta = label("\(proj)\(statusSuffix)", size: 9.5, color: NSColor.white.withAlphaComponent(0.36), weight: .regular)
+        // Tiny 9.5px sender line ABOVE the bubble (Scheme B: Agent + [Workspace pill] + Session Title + · Time)
+        let maxBubbleW = rowWidth - 46
+        let name = label(s.kind.rawValue, size: 9.5, color: bColor.withAlphaComponent(0.95), weight: .bold)
+        name.setContentHuggingPriority(.required, for: .horizontal)
+        name.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let senderLine = NSStackView(views: [name, meta])
+        var senderViews: [NSView] = [name]
+
+        if !s.title.isEmpty {
+            let wsLbl = label(s.title, size: 9.0, color: NSColor.white.withAlphaComponent(0.62), weight: .medium)
+            wsLbl.translatesAutoresizingMaskIntoConstraints = false
+            wsLbl.setContentHuggingPriority(.required, for: .horizontal)
+            wsLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let wsBox = NSView()
+            wsBox.wantsLayer = true
+            wsBox.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            wsBox.layer?.cornerRadius = 4
+            wsBox.translatesAutoresizingMaskIntoConstraints = false
+            wsBox.addSubview(wsLbl)
+            NSLayoutConstraint.activate([
+                wsLbl.leadingAnchor.constraint(equalTo: wsBox.leadingAnchor, constant: 5),
+                wsLbl.trailingAnchor.constraint(equalTo: wsBox.trailingAnchor, constant: -5),
+                wsLbl.topAnchor.constraint(equalTo: wsBox.topAnchor, constant: 1),
+                wsLbl.bottomAnchor.constraint(equalTo: wsBox.bottomAnchor, constant: -1),
+            ])
+            wsBox.setContentHuggingPriority(.required, for: .horizontal)
+            wsBox.setContentCompressionResistancePriority(.required, for: .horizontal)
+            senderViews.append(wsBox)
+        }
+
+        // Session title (shown when present and distinct from workspace name; auto-omitted for Codex if none)
+        let sessionTitle = s.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sessionTitle.isEmpty && sessionTitle != s.title {
+            let titleLbl = label(sessionTitle, size: 9.5, color: NSColor.white.withAlphaComponent(0.74), weight: .medium)
+            titleLbl.lineBreakMode = .byTruncatingTail
+            titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            senderViews.append(titleLbl)
+        }
+
+        let statusSuffix = isAttention ? "等你确认" : (isWorking ? "正在输入" : relative(s.lastModified))
+        let timeLbl = label("· \(statusSuffix)", size: 9.5, color: NSColor.white.withAlphaComponent(0.36), weight: .regular)
+        timeLbl.setContentHuggingPriority(.required, for: .horizontal)
+        timeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+        senderViews.append(timeLbl)
+
+        let senderLine = NSStackView(views: senderViews)
         senderLine.orientation = .horizontal
         senderLine.alignment = .centerY
         senderLine.spacing = 5
         senderLine.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 0)
+        senderLine.translatesAutoresizingMaskIntoConstraints = false
+        senderLine.widthAnchor.constraint(lessThanOrEqualToConstant: maxBubbleW).isActive = true
 
         // Auto-width speech bubble with asymmetric top-left tail corner
         let bubble = ChatBubbleView()
@@ -1404,8 +1445,6 @@ final class SessionListController: NSViewController {
             bubble.fillColor = NSColor.white.withAlphaComponent(0.08)
             bubble.borderColor = NSColor.white.withAlphaComponent(0.07)
         }
-
-        let maxBubbleW = rowWidth - 46
         if isWorking && !isAttention {
             // Playful 3-dot typing indicator bubble!
             let dots = TypingDotsView()
