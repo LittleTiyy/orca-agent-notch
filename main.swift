@@ -1626,7 +1626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toastWindow: NSWindow!
     private let toastView = ToastBubbleView()
     private var toastDismissWork: DispatchWorkItem?
-    private var lastToastAt: [String: Date] = [:]
+    private var toastHideAt: TimeInterval? = nil
+    private var lastToastSignature: [String: String] = [:]
     private let notchView = NotchView()
     private let indicatorView = IndicatorView()
     private let scanner = SessionScanner()
@@ -1828,13 +1829,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         indicatorWindow.contentView = indicatorView
         indicatorView.placement = placement
 
-        // Lightweight toast notification window (appears next to buddy on Done / Needs Decision)
-        toastWindow = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 256, height: 48),
+        // Lightweight non-blocking toast notification window (auto-dismisses after 3s, never sticks)
+        toastWindow = NSPanel(contentRect: NSRect(x: -10000, y: -10000, width: 1, height: 1),
                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         toastWindow.isOpaque = false
         toastWindow.backgroundColor = .clear
         toastWindow.hasShadow = true
         toastWindow.level = .statusBar
+        toastWindow.alphaValue = 0
+        toastWindow.ignoresMouseEvents = true
         toastWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         toastWindow.contentView = toastView
         toastView.onClick = { [weak self] in
@@ -2067,10 +2070,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showToast(sessionID: String, title: String, subtitle: String, variant: Int, isAttention: Bool) {
         // Anti-disturb: if user is already looking at Orca, skip non-urgent Done toast
         if !isAttention && isOrcaFrontmost { return }
-        // Per-session cooldown (15s) so the same session never spams or keeps the toast stuck
-        let now = Date()
-        if let prev = lastToastAt[sessionID], now.timeIntervalSince(prev) < 15 { return }
-        lastToastAt[sessionID] = now
+        // Never re-show the exact same notification for the same session
+        let sig = "\(isAttention)|\(subtitle)"
+        if lastToastSignature[sessionID] == sig { return }
+        lastToastSignature[sessionID] = sig
 
         toastDismissWork?.cancel()
         toastView.titleText = title
@@ -2094,6 +2097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let y = (ind.minY - h - 8 >= s.minY + 12) ? (ind.minY - h - 8) : (ind.maxY + 8)
             frame = NSRect(x: x, y: y, width: w, height: h)
         }
+        toastWindow.alphaValue = 1.0
         toastWindow.setFrame(frame, display: true)
         toastWindow.orderFrontRegardless()
 
@@ -2105,7 +2109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let duration: TimeInterval = isAttention ? 6.0 : 3.5
+        let duration: TimeInterval = isAttention ? 5.0 : 3.0
+        toastHideAt = ProcessInfo.processInfo.systemUptime + duration
         let work = DispatchWorkItem { [weak self] in self?.hideToast() }
         toastDismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
@@ -2114,7 +2119,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func hideToast() {
         toastDismissWork?.cancel()
         toastDismissWork = nil
+        toastHideAt = nil
+        toastWindow.alphaValue = 0
         toastWindow.orderOut(nil)
+        toastWindow.setFrame(NSRect(x: -10000, y: -10000, width: 1, height: 1), display: false)
     }
 
     private func updateVisibilityForInactivity() {
@@ -2353,6 +2361,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func tick() {
         let loc = NSEvent.mouseLocation
         var edgeMoved = false
+
+        // Hard failsafe: guarantee toast ALWAYS disappears on time and never lingers
+        if let deadline = toastHideAt, ProcessInfo.processInfo.systemUptime >= deadline {
+            hideToast()
+        }
 
         // Smooth edge peek-out animation for left/right edge modes (2/3 peeking -> full body on hover)
         if !isDeepHidden && (placement == .leftEdge || placement == .rightEdge) {
