@@ -1059,6 +1059,64 @@ final class BuddyIconView: NSView {
     }
 }
 
+/// Asymmetric speech-bubble background view (4px top-left tail corner, 15px other corners) like iMessage/WeChat.
+final class ChatBubbleView: NSView {
+    var fillColor: NSColor = NSColor.white.withAlphaComponent(0.08) { didSet { needsDisplay = true } }
+    var borderColor: NSColor = NSColor.white.withAlphaComponent(0.08) { didSet { needsDisplay = true } }
+    var onClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onClick?() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let tl: CGFloat = 4
+        let r: CGFloat = min(14, min(b.width, b.height) / 2)
+        let path = NSBezierPath()
+        // AppKit coordinates: minY = bottom, maxY = top
+        path.move(to: NSPoint(x: b.minX + tl, y: b.maxY))
+        path.line(to: NSPoint(x: b.maxX - r, y: b.maxY))
+        path.appendArc(withCenter: NSPoint(x: b.maxX - r, y: b.maxY - r), radius: r, startAngle: 90, endAngle: 0, clockwise: true)
+        path.line(to: NSPoint(x: b.maxX, y: b.minY + r))
+        path.appendArc(withCenter: NSPoint(x: b.maxX - r, y: b.minY + r), radius: r, startAngle: 0, endAngle: -90, clockwise: true)
+        path.line(to: NSPoint(x: b.minX + r, y: b.minY))
+        path.appendArc(withCenter: NSPoint(x: b.minX + r, y: b.minY + r), radius: r, startAngle: -90, endAngle: -180, clockwise: true)
+        path.line(to: NSPoint(x: b.minX, y: b.maxY - tl))
+        path.appendArc(withCenter: NSPoint(x: b.minX + tl, y: b.maxY - tl), radius: tl, startAngle: 180, endAngle: 90, clockwise: true)
+        path.close()
+        fillColor.setFill()
+        path.fill()
+        borderColor.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+}
+
+/// Animated 3-dot typing indicator inside a Working speech bubble.
+final class TypingDotsView: NSView {
+    var t: CGFloat = 0 { didSet { needsDisplay = true } }
+    var tint: NSColor = NSColor(red: 0.44, green: 0.82, blue: 1.0, alpha: 1)
+    override var intrinsicContentSize: NSSize { NSSize(width: 34, height: 14) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setShouldAntialias(true)
+        let d: CGFloat = 5.0
+        let gap: CGFloat = 4.5
+        let totalW = 3 * d + 2 * gap
+        let x0 = (bounds.width - totalW) / 2
+        for i in 0..<3 {
+            let phase = t * 4.5 - CGFloat(i) * 0.75
+            let lift = max(0, sin(phase)) * 3.2
+            let alpha = 0.42 + 0.58 * max(0, sin(phase))
+            ctx.setFillColor(tint.withAlphaComponent(alpha).cgColor)
+            let x = x0 + CGFloat(i) * (d + gap)
+            let y = bounds.midY - d / 2 + lift - 1.0
+            ctx.fillEllipse(in: CGRect(x: x, y: y, width: d, height: d))
+        }
+    }
+}
+
 /// Clean subtle hairline separator.
 final class SubtleSeparator: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
@@ -1086,6 +1144,7 @@ final class SessionListController: NSViewController {
     var onSelectSession: ((AgentSession) -> Void)?
     private let stack = NSStackView()
     private var icons: [BuddyIconView] = []
+    private var typingViews: [TypingDotsView] = []
     private var animTimer: Timer?
     private var isPanelVisible = false
     private var expandedIDs = Set<String>()
@@ -1104,12 +1163,15 @@ final class SessionListController: NSViewController {
 
     private func startAnimTimerIfNeeded() {
         guard isPanelVisible, animTimer == nil else { return }
-        let hasAnimated = icons.contains { $0.mood == .working || $0.mood == .attention }
+        let hasAnimated = icons.contains { $0.mood == .working || $0.mood == .attention } || !typingViews.isEmpty
         guard hasAnimated else { return }
         animTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
             guard let self, self.isPanelVisible else { return }
             for icon in self.icons where icon.mood == .working || icon.mood == .attention {
                 icon.t += 0.06
+            }
+            for tv in self.typingViews {
+                tv.t += 0.06
             }
         }
     }
@@ -1150,68 +1212,97 @@ final class SessionListController: NSViewController {
     private func rebuild() {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         icons.removeAll()
+        typingViews.removeAll()
 
         let now = Date()
         let activeOrRecent = sessions.filter { s in
             s.anyAttention || s.anyBusy || now.timeIntervalSince(s.effectiveLastModified) < 20 * 60
         }
-        var bubbleSessions = Array(activeOrRecent.prefix(4))
-        // If everything is older than 20m, show just 1 latest bubble so the wall isn't empty
-        if bubbleSessions.isEmpty, let first = sessions.first {
-            bubbleSessions = [first]
+        var chatSessions = Array(activeOrRecent.prefix(4))
+        // If everyone is resting, show the 1 latest message so the chat isn't blank
+        if chatSessions.isEmpty, let first = sessions.first {
+            chatSessions = [first]
         }
-        let bubbleIDs = Set(bubbleSessions.map(\.id))
-        let finishedTail = sessions.filter { !bubbleIDs.contains($0.id) }.prefix(3)
+        let chatIDs = Set(chatSessions.map(\.id))
+        // Resting area: all stopped / older buddies lined up horizontally at the bottom
+        let restingSessions = sessions.filter { !chatIDs.contains($0.id) && !$0.anyBusy && !$0.anyAttention }.prefix(4)
 
-        // Minimal header row
+        // Group chat header bar
         let activeCount = sessions.filter { $0.anyBusy || $0.anyAttention }.count
-        let headerTitle = activeCount > 0 ? "进行中 · \(activeCount)" : "最近动态"
-        let headerColor = activeCount > 0
-            ? NSColor(red: 0.56, green: 0.86, blue: 1.0, alpha: 0.9)
-            : NSColor.white.withAlphaComponent(0.45)
-        let hLbl = label(headerTitle, size: 11, color: headerColor, weight: .semibold)
+        let roomTitle = label("Orca 小队群聊", size: 12, color: NSColor.white.withAlphaComponent(0.90), weight: .semibold)
+        var headerLeftViews: [NSView] = [roomTitle]
+        if activeCount > 0 {
+            let dot = NSView()
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 2.5
+            dot.layer?.backgroundColor = NSColor(red: 0.40, green: 0.83, blue: 1.0, alpha: 1).cgColor
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.widthAnchor.constraint(equalToConstant: 5).isActive = true
+            dot.heightAnchor.constraint(equalToConstant: 5).isActive = true
+
+            let badgeLbl = label("\(activeCount) 位发言中", size: 10, color: NSColor(red: 0.44, green: 0.84, blue: 1.0, alpha: 1), weight: .medium)
+            let badgeStack = NSStackView(views: [dot, badgeLbl])
+            badgeStack.orientation = .horizontal
+            badgeStack.alignment = .centerY
+            badgeStack.spacing = 4
+            badgeStack.edgeInsets = NSEdgeInsets(top: 2, left: 7, bottom: 2, right: 7)
+            badgeStack.wantsLayer = true
+            badgeStack.layer?.backgroundColor = NSColor(red: 0.40, green: 0.83, blue: 1.0, alpha: 0.13).cgColor
+            badgeStack.layer?.cornerRadius = 8
+            headerLeftViews.append(badgeStack)
+        }
         let openBtn = NSButton(title: "打开 Orca ↗", target: self, action: #selector(openOrcaClicked))
         openBtn.isBordered = false
         openBtn.font = roundedFont(size: 10.5, weight: .medium)
-        openBtn.contentTintColor = NSColor.white.withAlphaComponent(0.50)
+        openBtn.contentTintColor = NSColor.white.withAlphaComponent(0.45)
+
         let hSpacer = NSView()
         hSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let header = NSStackView(views: [hLbl, hSpacer, openBtn])
+        let header = NSStackView(views: headerLeftViews + [hSpacer, openBtn])
         header.orientation = .horizontal
         header.alignment = .centerY
+        header.spacing = 8
         header.translatesAutoresizingMaskIntoConstraints = false
         header.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
         stack.addArrangedSubview(header)
 
-        if bubbleSessions.isEmpty {
-            stack.addArrangedSubview(label("暂时还没有活跃的 Agent 对话", size: 12, color: .secondaryLabelColor, weight: .regular))
+        let topSep = SubtleSeparator()
+        topSep.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(topSep)
+        topSep.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+        topSep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+        if chatSessions.isEmpty {
+            stack.addArrangedSubview(label("小队成员都在休息中…", size: 12, color: .secondaryLabelColor, weight: .regular))
             return
         }
 
-        // Peeko-style Bubbles Wall: buddy on left + frosted speech bubble with latest reply
-        for s in bubbleSessions {
-            stack.addArrangedSubview(bubbleRow(for: s))
+        // Chat order: oldest -> newest/working at the bottom, just like a real group chat!
+        for s in chatSessions.reversed() {
+            stack.addArrangedSubview(chatMessageRow(for: s))
         }
 
-        // Compact single-line footer for older finished sessions (no clutter!)
-        if !finishedTail.isEmpty {
-            let sep = SubtleSeparator()
-            sep.translatesAutoresizingMaskIntoConstraints = false
-            stack.addArrangedSubview(sep)
-            sep.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
-            sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        // Bottom "休息区" (Resting Area): horizontal row of resting buddies
+        if !restingSessions.isEmpty {
+            let botSep = SubtleSeparator()
+            botSep.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(botSep)
+            botSep.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+            botSep.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-            var chips: [NSView] = [label("更早", size: 10, color: NSColor.white.withAlphaComponent(0.35), weight: .medium)]
-            for s in finishedTail {
-                chips.append(compactFinishedChip(for: s))
+            var restViews: [NSView] = [
+                label("休息区", size: 9.5, color: NSColor.white.withAlphaComponent(0.36), weight: .medium)
+            ]
+            for s in restingSessions {
+                restViews.append(restingBuddyChip(for: s))
             }
-            let tailRow = NSStackView(views: chips)
-            tailRow.orientation = .horizontal
-            tailRow.alignment = .centerY
-            tailRow.spacing = 6
-            tailRow.translatesAutoresizingMaskIntoConstraints = false
-            tailRow.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth).isActive = true
-            stack.addArrangedSubview(tailRow)
+            let restRow = NSStackView(views: restViews)
+            restRow.orientation = .horizontal
+            restRow.alignment = .centerY
+            restRow.spacing = 6
+            restRow.translatesAutoresizingMaskIntoConstraints = false
+            restRow.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth).isActive = true
+            stack.addArrangedSubview(restRow)
         }
 
         if isPanelVisible {
@@ -1227,116 +1318,113 @@ final class SessionListController: NSViewController {
         }
     }
 
-    private func compactFinishedChip(for s: AgentSession) -> NSView {
+    private func restingBuddyChip(for s: AgentSession) -> NSView {
         let mini = BuddyIconView()
-        mini.mood = .idle
+        mini.mood = .sleeping
         mini.variant = BuddyArt.variant(for: s.id)
         mini.translatesAutoresizingMaskIntoConstraints = false
-        mini.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        mini.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        mini.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        mini.heightAnchor.constraint(equalToConstant: 16).isActive = true
 
-        let text = label("\(s.kind.rawValue) · \(relative(s.lastModified))", size: 10, color: NSColor.white.withAlphaComponent(0.45), weight: .regular)
+        let text = label("\(s.kind.rawValue) · \(relative(s.lastModified))", size: 9.5, color: NSColor.white.withAlphaComponent(0.45), weight: .regular)
         let chipStack = NSStackView(views: [mini, text])
         chipStack.orientation = .horizontal
         chipStack.alignment = .centerY
         chipStack.spacing = 4
-        chipStack.edgeInsets = NSEdgeInsets(top: 3, left: 6, bottom: 3, right: 7)
+        chipStack.edgeInsets = NSEdgeInsets(top: 3, left: 5, bottom: 3, right: 7)
         chipStack.wantsLayer = true
-        chipStack.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
-        chipStack.layer?.cornerRadius = 9
+        chipStack.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.055).cgColor
+        chipStack.layer?.cornerRadius = 10
         return chipStack
     }
 
-    private func bubbleRow(for s: AgentSession) -> NSView {
+    /// True group-chat message row: small avatar left, tiny 9.5px sender line ABOVE an auto-width speech bubble.
+    private func chatMessageRow(for s: AgentSession) -> NSView {
         let isAttention = s.anyAttention
         let isWorking = s.anyBusy
-        let isActive = isAttention || isWorking
+        let bColor = brandColor(for: s.kind)
 
-        // Left: expressive animated buddy
+        // Left: expressive animated buddy avatar (top-aligned like WeChat/iMessage)
         let icon = BuddyIconView()
         icon.mood = isAttention ? .attention : (isWorking ? .working : .done)
         icon.variant = BuddyArt.variant(for: s.id)
         icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
         icons.append(icon)
 
-        // Agent brand micro-dot + clean brand-colored name (replaces clunky pills!)
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3
-        let bColor = brandColor(for: s.kind)
-        dot.layer?.backgroundColor = (isActive ? bColor : bColor.withAlphaComponent(0.45)).cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.widthAnchor.constraint(equalToConstant: 6).isActive = true
-        dot.heightAnchor.constraint(equalToConstant: 6).isActive = true
-
-        let name = label(s.kind.rawValue, size: 12, color: isActive ? bColor : bColor.withAlphaComponent(0.65), weight: .semibold)
-
-        var headerViews: [NSView] = [dot, name]
-        if isAttention {
-            headerViews.append(label("等你确认", size: 10.5, color: NSColor(red: 1.0, green: 0.82, blue: 0.34, alpha: 1), weight: .semibold))
-        } else if isWorking {
-            headerViews.append(label("思考中…", size: 10.5, color: NSColor.white.withAlphaComponent(0.55), weight: .regular))
-        } else {
-            headerViews.append(label("✓", size: 10.5, color: NSColor(red: 0.30, green: 0.88, blue: 0.56, alpha: 0.85), weight: .bold))
-        }
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        headerViews.append(spacer)
-
+        // Tiny 9.5px sender signature ABOVE the bubble
+        let name = label(s.kind.rawValue, size: 9.5, color: bColor.withAlphaComponent(0.92), weight: .semibold)
         let proj = s.title.isEmpty ? "" : "\(s.title) · "
-        let meta = label("\(proj)\(relative(s.lastModified))", size: 10, color: NSColor.white.withAlphaComponent(0.38), weight: .regular)
-        meta.setContentCompressionResistancePriority(.required, for: .horizontal)
-        meta.setContentHuggingPriority(.required, for: .horizontal)
-        headerViews.append(meta)
+        let statusSuffix = isAttention ? "等你确认" : (isWorking ? "正在输入" : relative(s.lastModified))
+        let meta = label("\(proj)\(statusSuffix)", size: 9.5, color: NSColor.white.withAlphaComponent(0.36), weight: .regular)
 
-        let top = NSStackView(views: headerViews)
-        top.orientation = .horizontal
-        top.alignment = .centerY
-        top.spacing = 6
-        top.translatesAutoresizingMaskIntoConstraints = false
+        let senderLine = NSStackView(views: [name, meta])
+        senderLine.orientation = .horizontal
+        senderLine.alignment = .centerY
+        senderLine.spacing = 5
+        senderLine.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 0)
 
-        // Latest reply text inside speech bubble (2 clean lines)
-        let replyText = !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "已就绪" : s.prompt)
-        let body = NSTextField(wrappingLabelWithString: replyText)
-        body.font = roundedFont(size: 11.5, weight: .regular)
-        body.textColor = NSColor.white.withAlphaComponent(isActive ? 0.92 : 0.68)
-        body.maximumNumberOfLines = 2
-        body.lineBreakMode = .byTruncatingTail
-        body.preferredMaxLayoutWidth = rowWidth - 62
-
-        // Speech bubble container
-        let bubble = NSStackView(views: [top, body])
-        bubble.orientation = .vertical
-        bubble.alignment = .leading
-        bubble.spacing = 4
-        bubble.edgeInsets = NSEdgeInsets(top: 8, left: 11, bottom: 8, right: 11)
+        // Auto-width speech bubble with asymmetric top-left tail corner
+        let bubble = ChatBubbleView()
         bubble.translatesAutoresizingMaskIntoConstraints = false
-        bubble.wantsLayer = true
-        bubble.layer?.cornerRadius = 14
+        bubble.onClick = { [weak self] in self?.openOrcaClicked() }
         if isAttention {
-            bubble.layer?.backgroundColor = NSColor(red: 1.00, green: 0.72, blue: 0.16, alpha: 0.14).cgColor
-            bubble.layer?.borderWidth = 1
-            bubble.layer?.borderColor = NSColor(red: 1.00, green: 0.78, blue: 0.24, alpha: 0.42).cgColor
+            bubble.fillColor = NSColor(red: 1.00, green: 0.72, blue: 0.16, alpha: 0.15)
+            bubble.borderColor = NSColor(red: 1.00, green: 0.78, blue: 0.24, alpha: 0.42)
         } else if isWorking {
-            bubble.layer?.backgroundColor = bColor.withAlphaComponent(0.11).cgColor
-            bubble.layer?.borderWidth = 1
-            bubble.layer?.borderColor = bColor.withAlphaComponent(0.30).cgColor
+            bubble.fillColor = bColor.withAlphaComponent(0.13)
+            bubble.borderColor = bColor.withAlphaComponent(0.28)
         } else {
-            bubble.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.055).cgColor
-            bubble.layer?.borderWidth = 1
-            bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            bubble.fillColor = NSColor.white.withAlphaComponent(0.08)
+            bubble.borderColor = NSColor.white.withAlphaComponent(0.07)
         }
-        let bubbleW = rowWidth - 40
-        bubble.widthAnchor.constraint(equalToConstant: bubbleW).isActive = true
-        top.widthAnchor.constraint(equalToConstant: bubbleW - 22).isActive = true
 
-        let rowStack = NSStackView(views: [icon, bubble])
+        let maxBubbleW = rowWidth - 46
+        if isWorking && !isAttention {
+            // Playful 3-dot typing indicator bubble!
+            let dots = TypingDotsView()
+            dots.tint = bColor
+            dots.translatesAutoresizingMaskIntoConstraints = false
+            typingViews.append(dots)
+            bubble.addSubview(dots)
+            NSLayoutConstraint.activate([
+                dots.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11),
+                dots.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11),
+                dots.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 7),
+                dots.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -7),
+            ])
+        } else {
+            let replyBase = !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "已就绪" : s.prompt)
+            let displayText = isAttention ? "\(replyBase)  等你确认 →" : replyBase
+            let body = NSTextField(wrappingLabelWithString: displayText)
+            body.font = roundedFont(size: 11.5, weight: .regular)
+            body.textColor = isAttention
+                ? NSColor(red: 1.0, green: 0.92, blue: 0.72, alpha: 0.96)
+                : NSColor.white.withAlphaComponent(0.90)
+            body.maximumNumberOfLines = 2
+            body.lineBreakMode = .byTruncatingTail
+            body.preferredMaxLayoutWidth = maxBubbleW - 22
+            body.translatesAutoresizingMaskIntoConstraints = false
+            bubble.addSubview(body)
+            NSLayoutConstraint.activate([
+                body.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11),
+                body.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11),
+                body.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 7),
+                body.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -7),
+            ])
+        }
+
+        let msgCol = NSStackView(views: [senderLine, bubble])
+        msgCol.orientation = .vertical
+        msgCol.alignment = .leading
+        msgCol.spacing = 3
+        msgCol.translatesAutoresizingMaskIntoConstraints = false
+
+        let rowStack = NSStackView(views: [icon, msgCol])
         rowStack.orientation = .horizontal
-        rowStack.alignment = .centerY
-        rowStack.spacing = 8
+        rowStack.alignment = .top
+        rowStack.spacing = 9
         rowStack.translatesAutoresizingMaskIntoConstraints = false
         rowStack.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
         return rowStack
