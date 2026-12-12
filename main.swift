@@ -1231,11 +1231,13 @@ final class SessionListController: NSViewController {
         typingViews.removeAll()
 
         let now = Date()
-        let activeOrRecent = sessions.filter { s in
-            s.anyAttention || s.anyBusy || now.timeIntervalSince(s.effectiveLastModified) < 20 * 60
+        // Main chat wall: ONLY truly active (needs decision / working) or very recently finished (< 3 min) sessions!
+        // Viewed/older finished chats go straight to the bottom "休息区" so they never flood the chat wall.
+        let activeOrJustFinished = sessions.filter { s in
+            s.anyAttention || s.anyBusy || (s.anyLive && now.timeIntervalSince(s.effectiveLastModified) < 3 * 60)
         }
-        var chatSessions = Array(activeOrRecent.prefix(4))
-        // If everyone is resting, show the 1 latest message so the chat isn't blank
+        var chatSessions = Array(activeOrJustFinished.prefix(4))
+        // If everyone is resting, show just the 1 most recent message so the chat isn't blank
         if chatSessions.isEmpty, let first = sessions.first {
             chatSessions = [first]
         }
