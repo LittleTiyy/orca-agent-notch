@@ -1143,9 +1143,44 @@ final class SubtleSeparator: NSView {
     }
 }
 
+enum PanelMode: String {
+    case activeOnly = "activeOnly"
+    case chatFeed = "chatFeed"
+}
+
+struct ChatFeedEntry: Equatable {
+    let id: String
+    let sessionID: String
+    let kind: AgentKind
+    let variant: Int
+    let workspace: String
+    let sessionTitle: String
+    let replyText: String
+    let timestamp: Date
+    let isOrca: Bool
+}
+
 // MARK: - Session list popover
 
 final class SessionListController: NSViewController {
+    var panelMode: PanelMode = .activeOnly {
+        didSet {
+            if panelMode != oldValue {
+                lastFingerprint = ""
+                rebuild()
+                onLayoutChange?()
+            }
+        }
+    }
+    var chatFeed: [ChatFeedEntry] = [] {
+        didSet {
+            if panelMode == .chatFeed && chatFeed != oldValue {
+                lastFingerprint = ""
+                rebuild()
+                onLayoutChange?()
+            }
+        }
+    }
     var sessions: [AgentSession] = [] {
         didSet {
             let fp = makeFingerprint(sessions)
@@ -1158,7 +1193,10 @@ final class SessionListController: NSViewController {
     }
     var onLayoutChange: (() -> Void)?
     var onSelectSession: ((AgentSession) -> Void)?
-    private let stack = NSStackView()
+    private let outerStack = NSStackView()
+    private let scrollView = NSScrollView()
+    private let feedStack = NSStackView()
+    private var scrollHeightConstraint: NSLayoutConstraint?
     private var icons: [BuddyIconView] = []
     private var typingViews: [TypingDotsView] = []
     private var animTimer: Timer?
@@ -1166,6 +1204,7 @@ final class SessionListController: NSViewController {
     private var expandedIDs = Set<String>()
     private var lastFingerprint = ""
     private let rowWidth: CGFloat = 436
+    private let maxFeedHeight: CGFloat = 340
 
     func setPanelVisible(_ visible: Bool) {
         isPanelVisible = visible
@@ -1193,26 +1232,58 @@ final class SessionListController: NSViewController {
     }
 
     private func makeFingerprint(_ list: [AgentSession]) -> String {
-        list.prefix(8).map { s in
+        let base = list.prefix(8).map { s in
             let bucket = Int(Date().timeIntervalSince(s.lastModified) / 60)
             return "\(s.id)|\(s.anyAttention)|\(s.anyBusy)|\(s.anyLive)|\(s.snippet)|\(s.title)|\(bucket)"
         }.joined(separator: ";")
+        return "\(panelMode.rawValue)#\(chatFeed.count)#\(base)"
     }
 
     override func loadView() {
         let v = NSView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        v.addSubview(stack)
+        outerStack.orientation = .vertical
+        outerStack.alignment = .leading
+        outerStack.spacing = 8
+        outerStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
+        outerStack.translatesAutoresizingMaskIntoConstraints = false
+        v.addSubview(outerStack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: v.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: v.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: v.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            outerStack.topAnchor.constraint(equalTo: v.topAnchor),
+            outerStack.bottomAnchor.constraint(equalTo: v.bottomAnchor),
+            outerStack.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            outerStack.trailingAnchor.constraint(equalTo: v.trailingAnchor),
         ])
+
+        // Smart scroll container for chat messages (no scrollbar when short, smooth scroll when tall!)
+        feedStack.orientation = .vertical
+        feedStack.alignment = .leading
+        feedStack.spacing = 9
+        feedStack.edgeInsets = NSEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        feedStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let clipDoc = NSView()
+        clipDoc.translatesAutoresizingMaskIntoConstraints = false
+        clipDoc.addSubview(feedStack)
+        NSLayoutConstraint.activate([
+            feedStack.topAnchor.constraint(equalTo: clipDoc.topAnchor),
+            feedStack.bottomAnchor.constraint(equalTo: clipDoc.bottomAnchor),
+            feedStack.leadingAnchor.constraint(equalTo: clipDoc.leadingAnchor),
+            feedStack.trailingAnchor.constraint(equalTo: clipDoc.trailingAnchor),
+            clipDoc.widthAnchor.constraint(equalToConstant: rowWidth),
+        ])
+
+        scrollView.documentView = clipDoc
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+        let hc = scrollView.heightAnchor.constraint(equalToConstant: 80)
+        hc.isActive = true
+        scrollHeightConstraint = hc
+
         view = v
     }
 
@@ -1226,27 +1297,16 @@ final class SessionListController: NSViewController {
     }
 
     private func rebuild() {
-        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        outerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        feedStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         icons.removeAll()
         typingViews.removeAll()
 
         let now = Date()
-        // Main chat wall: ONLY truly active (needs decision / working) or very recently finished (< 3 min) sessions!
-        // Viewed/older finished chats go straight to the bottom "休息区" so they never flood the chat wall.
-        let activeOrJustFinished = sessions.filter { s in
-            s.anyAttention || s.anyBusy || (s.anyLive && now.timeIntervalSince(s.effectiveLastModified) < 3 * 60)
-        }
-        var chatSessions = Array(activeOrJustFinished.prefix(4))
-        // If everyone is resting, show just the 1 most recent message so the chat isn't blank
-        if chatSessions.isEmpty, let first = sessions.first {
-            chatSessions = [first]
-        }
-        let chatIDs = Set(chatSessions.map(\.id))
-        // Resting area: all stopped / older buddies lined up horizontally at the bottom
-        let restingSessions = sessions.filter { !chatIDs.contains($0.id) && !$0.anyBusy && !$0.anyAttention }.prefix(4)
+        let activeSessions = sessions.filter { $0.anyAttention || $0.anyBusy }
 
         // Group chat header bar
-        let activeCount = sessions.filter { $0.anyBusy || $0.anyAttention }.count
+        let activeCount = activeSessions.count
         let roomTitle = label("AI 小队群聊", size: 12, color: NSColor.white.withAlphaComponent(0.90), weight: .semibold)
         var headerLeftViews: [NSView] = [roomTitle]
         if activeCount > 0 {
@@ -1269,37 +1329,86 @@ final class SessionListController: NSViewController {
             badgeStack.layer?.cornerRadius = 8
             headerLeftViews.append(badgeStack)
         }
+
+        let modeTag = label(panelMode == .chatFeed ? "留痕模式" : "活跃模式", size: 9.5, color: NSColor.white.withAlphaComponent(0.32), weight: .medium)
         let hSpacer = NSView()
         hSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let header = NSStackView(views: headerLeftViews + [hSpacer])
+        let header = NSStackView(views: headerLeftViews + [hSpacer, modeTag])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
         header.translatesAutoresizingMaskIntoConstraints = false
         header.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
-        stack.addArrangedSubview(header)
+        outerStack.addArrangedSubview(header)
 
         let topSep = SubtleSeparator()
         topSep.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(topSep)
+        outerStack.addArrangedSubview(topSep)
         topSep.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
         topSep.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        if chatSessions.isEmpty {
-            stack.addArrangedSubview(label("小队成员都在休息中…", size: 12, color: .secondaryLabelColor, weight: .regular))
-            return
+        var shownInMainIDs = Set<String>()
+
+        if panelMode == .chatFeed {
+            // Mode 2: Group Chat Feed — every completed turn leaves a permanent chat bubble, newest at bottom!
+            for entry in chatFeed.suffix(30) {
+                feedStack.addArrangedSubview(feedEntryRow(for: entry))
+            }
+            for s in activeSessions {
+                shownInMainIDs.insert(s.id)
+                feedStack.addArrangedSubview(chatMessageRow(for: s))
+            }
+            if feedStack.arrangedSubviews.isEmpty {
+                if let first = sessions.first {
+                    shownInMainIDs.insert(first.id)
+                    feedStack.addArrangedSubview(chatMessageRow(for: first))
+                } else {
+                    feedStack.addArrangedSubview(label("还没有群聊记录，发条消息唤醒小队吧…", size: 11.5, color: .secondaryLabelColor, weight: .regular))
+                }
+            }
+        } else {
+            // Mode 1: Active Only — only truly active (working / attention / live < 3m) sessions
+            let activeOrJustFinished = sessions.filter { s in
+                s.anyAttention || s.anyBusy || (s.anyLive && now.timeIntervalSince(s.effectiveLastModified) < 3 * 60)
+            }
+            var chatSessions = Array(activeOrJustFinished.prefix(4))
+            if chatSessions.isEmpty, let first = sessions.first {
+                chatSessions = [first]
+            }
+            for s in chatSessions.reversed() {
+                shownInMainIDs.insert(s.id)
+                feedStack.addArrangedSubview(chatMessageRow(for: s))
+            }
+            if feedStack.arrangedSubviews.isEmpty {
+                feedStack.addArrangedSubview(label("小队成员都在休息中…", size: 12, color: .secondaryLabelColor, weight: .regular))
+            }
         }
 
-        // Chat order: oldest -> newest/working at the bottom, just like a real group chat!
-        for s in chatSessions.reversed() {
-            stack.addArrangedSubview(chatMessageRow(for: s))
+        // Measure natural feed height: fit snugly when short, cap & scroll when long!
+        feedStack.layoutSubtreeIfNeeded()
+        let naturalH = max(44, feedStack.fittingSize.height)
+        scrollHeightConstraint?.constant = min(naturalH, maxFeedHeight)
+        outerStack.addArrangedSubview(scrollView)
+
+        // Auto-scroll to latest message at the bottom (natural group chat behavior)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let doc = self.scrollView.documentView else { return }
+            doc.scroll(NSPoint(x: 0, y: 0))
+            // AppKit clipView origin is bottom-left (0 = bottom when non-flipped)
+            let maxY = max(0, doc.bounds.height - self.scrollView.contentView.bounds.height)
+            self.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+            if doc.isFlipped {
+                self.scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+            }
+            self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
         }
 
         // Bottom "休息区" (Resting Area): horizontal row of resting buddies
+        let restingSessions = sessions.filter { !shownInMainIDs.contains($0.id) && !$0.anyBusy && !$0.anyAttention }.prefix(4)
         if !restingSessions.isEmpty {
             let botSep = SubtleSeparator()
             botSep.translatesAutoresizingMaskIntoConstraints = false
-            stack.addArrangedSubview(botSep)
+            outerStack.addArrangedSubview(botSep)
             botSep.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
             botSep.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
@@ -1318,7 +1427,7 @@ final class SessionListController: NSViewController {
             restRow.spacing = 6
             restRow.translatesAutoresizingMaskIntoConstraints = false
             restRow.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
-            stack.addArrangedSubview(restRow)
+            outerStack.addArrangedSubview(restRow)
         }
 
         if isPanelVisible {
@@ -1326,6 +1435,20 @@ final class SessionListController: NSViewController {
             animTimer = nil
             startAnimTimerIfNeeded()
         }
+    }
+
+    private func feedEntryRow(for entry: ChatFeedEntry) -> NSView {
+        var s = AgentSession(
+            id: entry.sessionID,
+            kind: entry.kind,
+            title: entry.workspace,
+            snippet: entry.replyText,
+            model: "",
+            lastModified: entry.timestamp
+        )
+        s.prompt = entry.sessionTitle
+        s.isOrca = entry.isOrca
+        return chatMessageRow(for: s)
     }
 
     private func activateOwnerApp(for s: AgentSession) {
@@ -1508,7 +1631,8 @@ final class SessionListController: NSViewController {
     }
 
     var contentHeight: CGFloat {
-        stack.fittingSize.height
+        outerStack.layoutSubtreeIfNeeded()
+        return outerStack.fittingSize.height
     }
 
     private func roundedFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
@@ -1802,9 +1926,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let listController = SessionListController()
     private var statusItem: NSStatusItem?
     private var placementMenuItems: [PlacementMode: NSMenuItem] = [:]
+    private var panelModeMenuItems: [PanelMode: NSMenuItem] = [:]
     private var hoverMenuItem: NSMenuItem?
     private var soundMenuItem: NSMenuItem?
     private var autoHideMenuItem: NSMenuItem?
+
+    private var chatFeed: [ChatFeedEntry] = []
+    private var didSeedFeed = false
 
     private var tickTimer: Timer?
     private var tickInterval: TimeInterval = 0.20
@@ -1832,6 +1960,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         didSet {
             UserDefaults.standard.set(placement.rawValue, forKey: "placementMode")
             applyPlacement()
+        }
+    }
+    private var panelMode: PanelMode {
+        didSet {
+            UserDefaults.standard.set(panelMode.rawValue, forKey: "panelMode")
+            listController.panelMode = panelMode
+            for (m, item) in panelModeMenuItems { item.state = (m == panelMode) ? .on : .off }
+            if expanded {
+                window.setFrame(expandedFrame(), display: true)
+            }
         }
     }
     private var hoverEnabled: Bool {
@@ -1865,6 +2003,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         let savedMode = UserDefaults.standard.string(forKey: "placementMode").flatMap(PlacementMode.init(rawValue:))
         self.placement = savedMode ?? .leftEdge
+        let savedPanel = UserDefaults.standard.string(forKey: "panelMode").flatMap(PanelMode.init(rawValue:))
+        self.panelMode = savedPanel ?? .activeOnly
         self.hoverEnabled = (UserDefaults.standard.object(forKey: "hoverEnabled") as? Bool) ?? true
         self.soundEnabled = (UserDefaults.standard.object(forKey: "soundEnabled") as? Bool) ?? true
         self.autoHideEnabled = (UserDefaults.standard.object(forKey: "autoHideEnabled") as? Bool) ?? true
@@ -2025,6 +2165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.setExpanded(!self.expanded)
         }
 
+        listController.panelMode = panelMode
         listController.onLayoutChange = { [weak self] in
             guard let self, self.expanded else { return }
             self.window.setFrame(self.expandedFrame(), display: true)
@@ -2092,6 +2233,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             placementMenuItems[mode] = mi
         }
         menu.addItem(NSMenuItem(title: "重置悬浮位置", action: #selector(resetFloating), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+
+        let pmHeader = NSMenuItem(title: "看板内容模式", action: nil, keyEquivalent: "")
+        pmHeader.isEnabled = false
+        menu.addItem(pmHeader)
+        let pModes: [(PanelMode, String)] = [
+            (.activeOnly, "仅当前活跃 (简洁)"),
+            (.chatFeed, "群聊留痕 (每次交付留一句)"),
+        ]
+        for (m, title) in pModes {
+            let mi = NSMenuItem(title: title, action: #selector(selectPanelMode(_:)), keyEquivalent: "")
+            mi.representedObject = m.rawValue
+            mi.state = (m == panelMode) ? .on : .off
+            menu.addItem(mi)
+            panelModeMenuItems[m] = mi
+        }
+        menu.addItem(NSMenuItem(title: "清空群聊留痕", action: #selector(clearChatFeed), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
 
         let hov = NSMenuItem(title: "鼠标移入自动展开面板", action: #selector(toggleHover), keyEquivalent: "")
@@ -2209,6 +2367,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let raw = sender.representedObject as? String,
               let mode = PlacementMode(rawValue: raw) else { return }
         placement = mode
+    }
+
+    @objc private func selectPanelMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = PanelMode(rawValue: raw) else { return }
+        panelMode = mode
+    }
+
+    @objc private func clearChatFeed() {
+        chatFeed.removeAll()
+        listController.chatFeed = []
     }
 
     @objc private func resetFloating() {
@@ -2428,13 +2597,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastActivityAt = Date()
         }
 
-        // 3. Sessions that just transitioned from busy -> finished show happy done badge + toast
+        // Seed chatFeed once on startup with up to 3 most recent real completed replies
+        if !didSeedFeed && !sessions.isEmpty {
+            didSeedFeed = true
+            let recentFinished = sessions.filter { !$0.anyBusy && !$0.snippet.isEmpty }.prefix(3).reversed()
+            for s in recentFinished {
+                chatFeed.append(ChatFeedEntry(
+                    id: "\(s.id):seed:\(Int(s.effectiveLastModified.timeIntervalSince1970))",
+                    sessionID: s.id,
+                    kind: s.kind,
+                    variant: BuddyArt.variant(for: s.id),
+                    workspace: s.title,
+                    sessionTitle: s.prompt,
+                    replyText: s.snippet,
+                    timestamp: s.effectiveLastModified,
+                    isOrca: s.isOrca
+                ))
+            }
+            listController.chatFeed = chatFeed
+        }
+
+        // 3. Sessions that just transitioned from busy -> finished show happy done badge + toast + append to chatFeed
         let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         for oldID in wasBusyIDs where !newBusyIDs.contains(oldID) {
             if let s = byID[oldID] {
                 let v = BuddyArt.variant(for: oldID)
                 doneSessions[oldID] = (s.kind, v)
                 lastActivityAt = Date()
+                let reply = !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "已完成本轮回复" : s.prompt)
+                // Append a new chat message entry to the persistent group chat feed (dedup consecutive identical)
+                let lastSame = chatFeed.last.map { $0.sessionID == s.id && $0.replyText == reply } ?? false
+                if !lastSame {
+                    chatFeed.append(ChatFeedEntry(
+                        id: "\(s.id):\(Int(Date().timeIntervalSince1970 * 1000))",
+                        sessionID: s.id,
+                        kind: s.kind,
+                        variant: v,
+                        workspace: s.title,
+                        sessionTitle: s.prompt,
+                        replyText: reply,
+                        timestamp: Date(),
+                        isOrca: s.isOrca
+                    ))
+                    if chatFeed.count > 30 {
+                        chatFeed.removeFirst(chatFeed.count - 30)
+                    }
+                    listController.chatFeed = chatFeed
+                }
                 showToast(
                     sessionID: oldID,
                     title: "\(s.kind.rawValue) 已完成回复",
