@@ -1269,14 +1269,9 @@ final class SessionListController: NSViewController {
             badgeStack.layer?.cornerRadius = 8
             headerLeftViews.append(badgeStack)
         }
-        let openBtn = NSButton(title: "打开 Orca ↗", target: self, action: #selector(openOrcaClicked))
-        openBtn.isBordered = false
-        openBtn.font = roundedFont(size: 10.5, weight: .medium)
-        openBtn.contentTintColor = NSColor.white.withAlphaComponent(0.45)
-
         let hSpacer = NSView()
         hSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let header = NSStackView(views: headerLeftViews + [hSpacer, openBtn])
+        let header = NSStackView(views: headerLeftViews + [hSpacer])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
@@ -1333,9 +1328,27 @@ final class SessionListController: NSViewController {
         }
     }
 
-    @objc private func openOrcaClicked() {
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.stablyai.orca").first {
-            app.activate()
+    private func activateOwnerApp(for s: AgentSession) {
+        let candidates: [String]
+        if s.isOrca {
+            candidates = ["com.stablyai.orca"]
+        } else {
+            switch s.kind {
+            case .antigravity:
+                candidates = ["com.google.antigravity", "com.google.antigravity.ide", "com.stablyai.orca", "com.apple.Terminal"]
+            case .codex:
+                candidates = ["com.openai.codex", "com.openai.chat", "com.stablyai.orca", "com.apple.Terminal"]
+            case .grok:
+                candidates = ["com.stablyai.orca", "com.apple.Terminal"]
+            case .claude:
+                candidates = ["com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
+            }
+        }
+        for bid in candidates {
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                app.activate()
+                return
+            }
         }
     }
 
@@ -1434,7 +1447,7 @@ final class SessionListController: NSViewController {
         // Auto-width speech bubble with asymmetric top-left tail corner
         let bubble = ChatBubbleView()
         bubble.translatesAutoresizingMaskIntoConstraints = false
-        bubble.onClick = { [weak self] in self?.openOrcaClicked() }
+        bubble.onClick = { [weak self] in self?.activateOwnerApp(for: s) }
         if isAttention {
             bubble.fillColor = NSColor(red: 1.00, green: 0.72, blue: 0.16, alpha: 0.15)
             bubble.borderColor = NSColor(red: 1.00, green: 0.78, blue: 0.24, alpha: 0.42)
