@@ -174,23 +174,33 @@ final class ProcessDiscovery {
     }
 
     private func run(_ path: String, _ args: [String], timeout: TimeInterval) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        do { try p.run() } catch { return nil }
-        var data = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            group.leave()
+        autoreleasepool {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: path)
+            p.arguments = args
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            defer {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+            }
+            do { try p.run() } catch { return nil }
+            try? pipe.fileHandleForWriting.close()
+            var data = Data()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                group.leave()
+            }
+            guard group.wait(timeout: .now() + timeout) == .success else {
+                p.terminate()
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
         }
-        guard group.wait(timeout: .now() + timeout) == .success else { p.terminate(); return nil }
-        return String(data: data, encoding: .utf8)
     }
 }
 
@@ -2294,6 +2304,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // Refresh kqueue WAL watcher & rescan after Mac wakes from sleep
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.startOrcaWatcher()
+            self?.rescan(includeProcesses: true)
+        }
+
         let sig = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
         sig.setEventHandler { [weak self] in
             guard let self else { return }
@@ -2676,47 +2694,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rescan(includeProcesses: Bool) {
         scanQueue.async { [weak self] in
-            guard let self else { return }
-            if includeProcesses {
-                var seen = Set<String>()
-                var cwdIndex: [String: Int] = [:]
-                for snap in self.discovery.liveTranscripts() {
-                    if let path = snap.transcriptPath {
-                        seen.insert(path)
-                    } else if snap.kind == .claude, let cwd = snap.cwd {
-                        let encoded = cwd.replacingOccurrences(of: "/", with: "-")
-                        let i = cwdIndex[encoded, default: 0]
-                        cwdIndex[encoded] = i + 1
-                        seen.insert("cwd#\(encoded)#\(i)")
+            autoreleasepool {
+                guard let self else { return }
+                if includeProcesses {
+                    var seen = Set<String>()
+                    var cwdIndex: [String: Int] = [:]
+                    for snap in self.discovery.liveTranscripts() {
+                        if let path = snap.transcriptPath {
+                            seen.insert(path)
+                        } else if snap.kind == .claude, let cwd = snap.cwd {
+                            let encoded = cwd.replacingOccurrences(of: "/", with: "-")
+                            let i = cwdIndex[encoded, default: 0]
+                            cwdIndex[encoded] = i + 1
+                            seen.insert("cwd#\(encoded)#\(i)")
+                        }
                     }
-                }
-                for p in seen { self.missCounts[p] = 0 }
-                for (p, n) in self.missCounts where !seen.contains(p) {
-                    if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
-                }
-                var live = Set<String>()
-                var cwdCounts: [String: Int] = [:]
-                for key in self.missCounts.keys {
-                    if key.hasPrefix("cwd#") {
-                        let encoded = String(key.dropFirst(4).split(separator: "#")[0])
-                        cwdCounts[encoded, default: 0] += 1
-                    } else {
-                        live.insert(key)
+                    for p in seen { self.missCounts[p] = 0 }
+                    for (p, n) in self.missCounts where !seen.contains(p) {
+                        if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
                     }
-                }
-                self.cachedLive = live
-                self.cachedCwdCounts = cwdCounts
-            }
-            let result = self.scanner.scan(live: self.cachedLive, claudeCwdCounts: self.cachedCwdCounts)
-            DispatchQueue.main.async {
-                self.listController.sessions = result
-                self.rebuildSquad(from: result)
-                if !self.expanded, !self.animating {
-                    if self.window.frame != self.collapsedFrame() {
-                        self.window.setFrame(self.collapsedFrame(), display: true)
+                    var live = Set<String>()
+                    var cwdCounts: [String: Int] = [:]
+                    for key in self.missCounts.keys {
+                        if key.hasPrefix("cwd#") {
+                            let encoded = String(key.dropFirst(4).split(separator: "#")[0])
+                            cwdCounts[encoded, default: 0] += 1
+                        } else {
+                            live.insert(key)
+                        }
                     }
+                    self.cachedLive = live
+                    self.cachedCwdCounts = cwdCounts
                 }
-                self.updateTickCadence()
+                let result = self.scanner.scan(live: self.cachedLive, claudeCwdCounts: self.cachedCwdCounts)
+                DispatchQueue.main.async {
+                    self.listController.sessions = result
+                    self.rebuildSquad(from: result)
+                    if !self.expanded, !self.animating {
+                        if self.window.frame != self.collapsedFrame() {
+                            self.window.setFrame(self.collapsedFrame(), display: true)
+                        }
+                    }
+                    self.updateTickCadence()
+                }
             }
         }
     }
