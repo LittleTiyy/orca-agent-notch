@@ -9,6 +9,7 @@ enum AgentKind: String, CaseIterable {
     case grok = "Grok"
     case codex = "Codex"
     case claude = "Claude Code"
+    case opencode = "OpenCode"
 }
 
 struct AgentSession {
@@ -65,13 +66,19 @@ final class ProcessDiscovery {
     func liveTranscripts() -> [Snapshot] {
         guard let psOut = run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,command="], timeout: Self.psTimeout) else { return [] }
         var candidates: [(pid: String, tty: String, kind: AgentKind)] = []
+        var foundOpenCode = false
         for line in psOut.split(whereSeparator: \.isNewline) {
             let parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(maxSplits: 3, whereSeparator: \.isWhitespace)
             guard parts.count == 4 else { continue }
             let pid = String(parts[0]), tty = String(parts[2])
             let command = String(parts[3]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard tty != "??", !command.isEmpty else { continue }  // agent must be terminal-attached
+            guard !command.isEmpty else { continue }
+            if isOpenCode(command) {
+                foundOpenCode = true
+                continue
+            }
+            guard tty != "??" else { continue }  // terminal-attached check for Claude/Codex
             if isClaude(command) { candidates.append((pid, tty, .claude)) }
             else if isCodex(command) { candidates.append((pid, tty, .codex)) }
         }
@@ -95,9 +102,12 @@ final class ProcessDiscovery {
                 guard let path = bestCodexTranscript(in: lsof),
                       claimed.insert("codex:\(path)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
-            case .antigravity, .grok:
+            case .antigravity, .grok, .opencode:
                 break
             }
+        }
+        if foundOpenCode {
+            out.append(Snapshot(kind: .opencode, transcriptPath: nil, cwd: nil))
         }
         return out
     }
@@ -133,6 +143,12 @@ final class ProcessDiscovery {
         let lowered = command.lowercased()
         guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
         return first == "codex" || first.hasSuffix("/codex") || lowered.contains("/codex/codex")
+    }
+
+    private func isOpenCode(_ command: String) -> Bool {
+        let lowered = command.lowercased()
+        guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
+        return first == "opencode" || first.hasSuffix("/opencode") || lowered.contains("/.opencode/bin/opencode")
     }
 
     private func workingDirectory(from lsof: String) -> String? {
@@ -214,7 +230,7 @@ final class SessionScanner {
     /// `claudeCwdCounts` = encoded-project-dir → number of claude processes
     /// with that cwd (the fallback when claude exposes no open transcript).
     /// Together they are the sole source of truth for isRunning.
-    func scan(live: Set<String>, claudeCwdCounts: [String: Int]) -> [AgentSession] {
+    func scan(live: Set<String>, claudeCwdCounts: [String: Int], openCodeAlive: Bool = false) -> [AgentSession] {
         let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < 6 * 3600 }
         let orcaSessions = scanOrca().filter(recent)
         let orcaNativeIDs = Set(orcaSessions.map(\.threadID).filter { !$0.isEmpty })
@@ -228,14 +244,134 @@ final class SessionScanner {
             return true
         }
         let standaloneAgy = scanStandaloneAntigravity(excludingIDs: orcaNativeIDs).filter(recent)
+        let openCodeSessions = scanOpenCode(processAlive: openCodeAlive, excludingIDs: orcaNativeIDs).filter(recent)
         let terminalClaude = scanClaude(live: live, cwdCounts: claudeCwdCounts).filter(recent)
-        var sessions = orcaSessions + standaloneAgy + terminalClaude + terminalCodex
+        var sessions = orcaSessions + standaloneAgy + openCodeSessions + terminalClaude + terminalCodex
         sessions.sort {
             if $0.anyAttention != $1.anyAttention { return $0.anyAttention }
             if $0.anyBusy != $1.anyBusy { return $0.anyBusy }
             return $0.effectiveLastModified > $1.effectiveLastModified
         }
         return sessions
+    }
+
+    /// Scans standalone OpenCode sessions under ~/.local/share/opencode/opencode.db in read-only mode.
+    private func scanOpenCode(processAlive: Bool, excludingIDs: Set<String>) -> [AgentSession] {
+        let dbPath = home
+            .appendingPathComponent(".local/share/opencode/opencode.db")
+            .path
+        guard fm.fileExists(atPath: dbPath) else { return [] }
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbPath, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 200)
+
+        let sql = """
+        SELECT
+          s.id,
+          COALESCE(s.directory, ''),
+          COALESCE(s.title, ''),
+          COALESCE(json_extract(s.model, '$.id'), ''),
+          COALESCE((SELECT json_extract(m.data, '$.role') FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC LIMIT 1), ''),
+          (SELECT json_extract(m.data, '$.time.completed') FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC LIMIT 1),
+          COALESCE((SELECT json_extract(m.data, '$.finish') FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC LIMIT 1), ''),
+          COALESCE((SELECT json_extract(m.data, '$.modelID') FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC LIMIT 1), ''),
+          COALESCE((SELECT MAX(m.time_updated) FROM message m WHERE m.session_id = s.id), 0),
+          COALESCE((SELECT MAX(p.time_updated) FROM part p WHERE p.session_id = s.id), 0),
+          CASE WHEN EXISTS (
+            SELECT 1 FROM part p
+            WHERE p.session_id = s.id
+              AND json_extract(p.data, '$.type') = 'tool'
+              AND json_extract(p.data, '$.state.status') IN ('running', 'pending')
+          ) THEN 1 ELSE 0 END,
+          CASE WHEN EXISTS (
+            SELECT 1 FROM part p
+            WHERE p.session_id = s.id
+              AND json_extract(p.data, '$.type') = 'tool'
+              AND json_extract(p.data, '$.state.status') IN ('running', 'pending')
+              AND lower(COALESCE(json_extract(p.data, '$.tool'), '')) IN ('question', 'ask_user_question', 'ask_question')
+          ) THEN 1 ELSE 0 END,
+          COALESCE((
+            SELECT COALESCE(json_extract(p.data, '$.text'), '')
+            FROM part p
+            WHERE p.session_id = s.id
+              AND json_extract(p.data, '$.type') = 'text'
+              AND length(trim(COALESCE(json_extract(p.data, '$.text'), ''))) > 0
+            ORDER BY p.time_updated DESC
+            LIMIT 1
+          ), '')
+        FROM session s
+        WHERE s.time_archived IS NULL AND s.parent_id IS NULL
+        ORDER BY s.time_updated DESC
+        LIMIT 15;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+
+        func colStr(_ idx: Int32) -> String {
+            guard let ptr = sqlite3_column_text(stmt, idx) else { return "" }
+            return String(cString: ptr)
+        }
+
+        var out: [AgentSession] = []
+        let now = Date()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let sid = colStr(0)
+            if excludingIDs.contains(sid) { continue }
+            let dir = colStr(1)
+            let rawTitle = colStr(2).trimmingCharacters(in: .whitespacesAndNewlines)
+            let sessModel = colStr(3)
+            let lastRole = colStr(4)
+            let lastMsgCompletedIsNull = (sqlite3_column_type(stmt, 5) == SQLITE_NULL || sqlite3_column_int64(stmt, 5) == 0)
+            let lastFinish = colStr(6)
+            let msgModel = colStr(7)
+            let lastMsgUpdated = sqlite3_column_int64(stmt, 8)
+            let lastPartUpdated = sqlite3_column_int64(stmt, 9)
+            let hasRunningTool = sqlite3_column_int(stmt, 10) == 1
+            let needsDecision = sqlite3_column_int(stmt, 11) == 1
+            let rawReply = colStr(12)
+
+            let realTsMs = max(lastMsgUpdated, lastPartUpdated)
+            if realTsMs == 0 { continue }
+
+            let modified = Date(timeIntervalSince1970: TimeInterval(realTsMs) / 1000.0)
+            let age = now.timeIntervalSince(modified)
+            let openTurn = (lastRole == "assistant" && lastMsgCompletedIsNull)
+                || hasRunningTool
+                || (lastRole == "assistant" && lastFinish == "tool-calls" && age < 20)
+                || (lastRole == "user" && age < 20)
+            let isBusy = processAlive && openTurn && age < 300
+            let isLive = processAlive && (isBusy || age < 180)
+
+            let wsName = (dir as NSString).lastPathComponent
+            let workspace = wsName.isEmpty ? "OpenCode" : wsName
+            let sessionTitle = rawTitle.hasPrefix("New session - ") ? "" : rawTitle
+            let model = !msgModel.isEmpty ? msgModel : (!sessModel.isEmpty ? sessModel : "OpenCode")
+            let snippet = cleanMarkdownPreview(rawReply)
+
+            var sess = AgentSession(
+                id: "opencode:\(sid)",
+                kind: .opencode,
+                title: workspace,
+                snippet: snippet.isEmpty ? (sessionTitle.isEmpty ? "OpenCode session" : sessionTitle) : snippet,
+                model: model,
+                lastModified: modified
+            )
+            sess.prompt = sessionTitle
+            sess.threadID = sid
+            sess.isLive = isLive
+            sess.orcaBusy = isBusy
+            sess.needsAttention = isLive && needsDecision
+            sess.lastActivity = modified
+            out.append(sess)
+        }
+        return out
     }
 
     /// Scans standalone Antigravity Desktop, IDE, and CLI sessions under ~/.gemini/antigravity*/brain/.
@@ -380,6 +516,7 @@ final class SessionScanner {
             case "grok": kind = .grok
             case "codex": kind = .codex
             case "claude", "claude-code": kind = .claude
+            case "opencode": kind = .opencode
             default: continue
             }
 
@@ -1303,6 +1440,7 @@ final class SessionListController: NSViewController {
         case .grok:        return NSColor(red: 1.00, green: 0.62, blue: 0.36, alpha: 1)
         case .codex:       return NSColor(red: 0.30, green: 0.90, blue: 0.68, alpha: 1)
         case .claude:      return NSColor(red: 1.00, green: 0.56, blue: 0.64, alpha: 1)
+        case .opencode:    return NSColor(red: 0.72, green: 0.56, blue: 1.00, alpha: 1)
         }
     }
 
@@ -1475,6 +1613,8 @@ final class SessionListController: NSViewController {
                 candidates = ["com.stablyai.orca", "com.apple.Terminal"]
             case .claude:
                 candidates = ["com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
+            case .opencode:
+                candidates = ["ai.opencode.desktop", "dev.opencode.app", "com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
             }
         }
         for bid in candidates {
@@ -1949,9 +2089,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var orcaWatcher: DispatchSourceFileSystemObject?
     private var orcaWatchFD: Int32 = -1
     private var orcaDebounceWork: DispatchWorkItem?
+    private var openCodeWatcher: DispatchSourceFileSystemObject?
+    private var openCodeDebounceWork: DispatchWorkItem?
     private var fullScanCounter = 0
     private var cachedLive: Set<String> = []
     private var cachedCwdCounts: [String: Int] = [:]
+    private var cachedOpenCodeAlive = false
 
     private var frame = 0
     private var wasBusyIDs = Set<String>()
@@ -2292,6 +2435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "com.stablyai.orca",
                 "com.openai.codex", "com.openai.chat",
                 "com.google.antigravity", "com.google.antigravity.ide",
+                "ai.opencode.desktop", "dev.opencode.app",
                 "com.mitchellh.ghostty", "com.apple.Terminal", "com.googlecode.iterm2",
                 "net.kovidgoyal.kitty", "dev.warp.Warp-Stable", "io.alacritty"
             ]
@@ -2304,11 +2448,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Refresh kqueue WAL watcher & rescan after Mac wakes from sleep
+        // Refresh kqueue WAL watchers & rescan after Mac wakes from sleep
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             self?.startOrcaWatcher()
+            self?.startOpenCodeWatcher()
             self?.rescan(includeProcesses: true)
         }
 
@@ -2323,6 +2468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setTickInterval(0.20)
         startOrcaWatcher()
+        startOpenCodeWatcher()
         rescan(includeProcesses: true)
         // Low-frequency 8s fallback poll for CLI/desktop agents; Orca itself is event-driven via kqueue!
         Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
@@ -2379,6 +2525,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         orcaWatcher?.cancel()
         orcaWatcher = nil
         orcaWatchFD = -1
+    }
+
+    /// Watches OpenCode's SQLite WAL file via macOS kqueue for immediate updates without polling.
+    private func startOpenCodeWatcher() {
+        stopOpenCodeWatcher()
+        let base = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/share/opencode")
+        let walPath = base.appendingPathComponent("opencode.db-wal").path
+        let dbPath = base.appendingPathComponent("opencode.db").path
+        let targetPath = FileManager.default.fileExists(atPath: walPath) ? walPath : dbPath
+        let fd = open(targetPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete],
+            queue: scanQueue
+        )
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let flags = src.data
+            if flags.contains(.rename) || flags.contains(.delete) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.startOpenCodeWatcher()
+                }
+            }
+            self.openCodeDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.rescan(includeProcesses: false)
+            }
+            self.openCodeDebounceWork = work
+            self.scanQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+        src.setCancelHandler { [fd] in close(fd) }
+        src.resume()
+        openCodeWatcher = src
+    }
+
+    private func stopOpenCodeWatcher() {
+        openCodeWatcher?.cancel()
+        openCodeWatcher = nil
     }
 
     @objc private func selectPlacement(_ sender: NSMenuItem) {
@@ -2708,8 +2894,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if includeProcesses {
                     var seen = Set<String>()
                     var cwdIndex: [String: Int] = [:]
+                    var openCodeFound = false
                     for snap in self.discovery.liveTranscripts() {
-                        if let path = snap.transcriptPath {
+                        if snap.kind == .opencode {
+                            openCodeFound = true
+                        } else if let path = snap.transcriptPath {
                             seen.insert(path)
                         } else if snap.kind == .claude, let cwd = snap.cwd {
                             let encoded = cwd.replacingOccurrences(of: "/", with: "-")
@@ -2718,6 +2907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             seen.insert("cwd#\(encoded)#\(i)")
                         }
                     }
+                    self.cachedOpenCodeAlive = openCodeFound
                     for p in seen { self.missCounts[p] = 0 }
                     for (p, n) in self.missCounts where !seen.contains(p) {
                         if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
@@ -2735,7 +2925,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.cachedLive = live
                     self.cachedCwdCounts = cwdCounts
                 }
-                let result = self.scanner.scan(live: self.cachedLive, claudeCwdCounts: self.cachedCwdCounts)
+                let result = self.scanner.scan(
+                    live: self.cachedLive,
+                    claudeCwdCounts: self.cachedCwdCounts,
+                    openCodeAlive: self.cachedOpenCodeAlive
+                )
                 DispatchQueue.main.async {
                     self.listController.sessions = result
                     self.rebuildSquad(from: result)
@@ -2847,7 +3041,8 @@ if CommandLine.arguments.contains("--scan") {
         else if s.kind == .claude, let c = s.cwd { cwdCounts[c.replacingOccurrences(of: "/", with: "-"), default: 0] += 1 }
     }
     print("== sessions ==")
-    for s in SessionScanner().scan(live: live, claudeCwdCounts: cwdCounts) {
+    let ocAlive = snaps.contains { $0.kind == .opencode }
+    for s in SessionScanner().scan(live: live, claudeCwdCounts: cwdCounts, openCodeAlive: ocAlive) {
         print("\(s.kind.rawValue) [\(s.title)] live=\(s.isLive) busy=\(s.isBusy) mtime=\(-s.lastModified.timeIntervalSinceNow)s kids=\(s.children.count)")
     }
     exit(0)
