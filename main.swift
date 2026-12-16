@@ -1956,7 +1956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var frame = 0
     private var wasBusyIDs = Set<String>()
     private var wasAttentionIDs = Set<String>()
-    private var doneSessions: [String: (kind: AgentKind, variant: Int)] = [:]
+    private var doneSessions: [String: (kind: AgentKind, variant: Int, doneAt: Date)] = [:]
     private var squad: [ActiveBuddy] = []
     private var lastActivityAt: Date? = nil
     private var isDeepHidden = false
@@ -2531,6 +2531,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             listController.setPanelVisible(false)
             indicatorWindow.orderFrontRegardless()
             window.ignoresMouseEvents = true
+            // User just viewed the panel — acknowledge & clear finished green checkmarks when closing
+            if !doneSessions.isEmpty {
+                doneSessions.removeAll()
+                rebuildSquad(from: listController.sessions)
+            }
             animatePanelLayer(open: false) { [weak self] in
                 guard let self, !self.expanded else { return }
                 self.notchView.expanded = false
@@ -2636,11 +2641,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 3. Sessions that just transitioned from busy -> finished show happy done badge + toast + append to chatFeed
+        let now = Date()
+        // Expire any unacknowledged green checkmarks older than 30 minutes
+        doneSessions = doneSessions.filter { now.timeIntervalSince($0.value.doneAt) < 30 * 60 }
+
         let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         for oldID in wasBusyIDs where !newBusyIDs.contains(oldID) {
             if let s = byID[oldID] {
                 let v = BuddyArt.variant(for: oldID)
-                doneSessions[oldID] = (s.kind, v)
+                doneSessions[oldID] = (s.kind, v, now)
                 lastActivityAt = Date()
                 let reply = !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "已完成本轮回复" : s.prompt)
                 // Append a new chat message entry to the persistent group chat feed (dedup consecutive identical)
