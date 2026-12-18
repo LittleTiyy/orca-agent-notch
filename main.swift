@@ -1895,7 +1895,7 @@ final class IndicatorView: NSView {
                     ? (idleSize / 2 - idleHidden + margin)
                     : (bounds.width - idleSize / 2 + idleHidden - margin)
                 let rect = CGRect(x: ix - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)
-                BuddyArt.draw(ctx, variant: 0, in: rect, mood: edgeReveal > 0.4 ? .working : .sleeping, t: t)
+                BuddyArt.draw(ctx, variant: 0, in: rect, mood: .sleeping, t: t)
                 return
             }
 
@@ -2254,7 +2254,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         indicatorView.placement = placement
         indicatorWindow.ignoresMouseEvents = (placement != .floating)
         indicatorWindow.setFrame(indicatorScreenRect, display: true)
-        indicatorWindow.orderFrontRegardless()
+        updateVisibilityForInactivity()
+        if !isDeepHidden {
+            indicatorWindow.orderFrontRegardless()
+        }
         for (mode, item) in placementMenuItems {
             item.state = (mode == placement) ? .on : .off
         }
@@ -2664,7 +2667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateVisibilityForInactivity() {
-        if !squad.isEmpty || expanded || !autoHideEnabled {
+        if !squad.isEmpty || !autoHideEnabled {
             if isDeepHidden {
                 isDeepHidden = false
                 indicatorWindow.orderFrontRegardless()
@@ -2715,7 +2718,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             animatePanelLayer(open: true)
         } else {
             listController.setPanelVisible(false)
-            indicatorWindow.orderFrontRegardless()
+            updateVisibilityForInactivity()
+            if !isDeepHidden {
+                indicatorWindow.orderFrontRegardless()
+            }
             window.ignoresMouseEvents = true
             // User just viewed the panel — acknowledge & clear finished green checkmarks when closing
             if !doneSessions.isEmpty {
@@ -2727,7 +2733,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.notchView.expanded = false
                 listView.removeFromSuperview()
                 self.window.setFrame(self.collapsedFrame(), display: true)
-                self.indicatorWindow.orderFrontRegardless()
+                self.updateVisibilityForInactivity()
+                if !self.isDeepHidden {
+                    self.indicatorWindow.orderFrontRegardless()
+                }
             }
         }
     }
