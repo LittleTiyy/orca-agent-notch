@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import SQLite3
 
 // MARK: - Model
@@ -189,7 +190,7 @@ final class ProcessDiscovery {
         }
     }
 
-    private func run(_ path: String, _ args: [String], timeout: TimeInterval) -> String? {
+    func run(_ path: String, _ args: [String], timeout: TimeInterval) -> String? {
         autoreleasepool {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: path)
@@ -197,23 +198,88 @@ final class ProcessDiscovery {
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = FileHandle.nullDevice
+            p.standardInput = FileHandle.nullDevice
             defer {
                 try? pipe.fileHandleForReading.close()
                 try? pipe.fileHandleForWriting.close()
             }
             do { try p.run() } catch { return nil }
             try? pipe.fileHandleForWriting.close()
-            var data = Data()
-            let group = DispatchGroup()
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                data = pipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                group.leave()
+
+            let pid = p.processIdentifier
+            let readFD = pipe.fileHandleForReading.fileDescriptor
+            let flags = fcntl(readFD, F_GETFL)
+            if flags >= 0 {
+                _ = fcntl(readFD, F_SETFL, flags | O_NONBLOCK)
             }
-            guard group.wait(timeout: .now() + timeout) == .success else {
-                p.terminate()
+
+            let timeoutNs = UInt64(max(0.0, timeout) * 1_000_000_000.0)
+            let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNs
+            var data = Data()
+            var buf = [UInt8](repeating: 0, count: 16_384)
+            var reachedEOF = false
+            var timedOut = false
+
+            while !reachedEOF {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs >= deadline {
+                    timedOut = true
+                    break
+                }
+                let remainingMs = Int32(min(Int64(50), max(Int64(1), Int64((deadline - nowNs) / 1_000_000))))
+                var pfd = pollfd(fd: readFD, events: Int16(POLLIN | POLLHUP), revents: 0)
+                let rc = Darwin.poll(&pfd, 1, remainingMs)
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if rc == 0 {
+                    continue
+                }
+                while true {
+                    let n = Darwin.read(readFD, &buf, buf.count)
+                    if n > 0 {
+                        data.append(contentsOf: buf[0..<n])
+                    } else if n == 0 {
+                        reachedEOF = true
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    } else {
+                        reachedEOF = true
+                        break
+                    }
+                }
+            }
+
+            func waitForChild(maxMs: Int64) -> Bool {
+                let waitDeadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0, maxMs)) * 1_000_000
+                var status: Int32 = 0
+                while true {
+                    let r = waitpid(pid, &status, WNOHANG)
+                    if r == pid || (r < 0 && errno == ECHILD) { return true }
+                    if r < 0 && errno != EINTR { return true }
+                    if DispatchTime.now().uptimeNanoseconds >= waitDeadline { return false }
+                    usleep(5_000)
+                }
+            }
+
+            if timedOut {
+                kill(pid, SIGTERM)
+                if !waitForChild(maxMs: 80) {
+                    kill(pid, SIGKILL)
+                    var status: Int32 = 0
+                    _ = waitpid(pid, &status, 0)
+                }
                 return nil
+            }
+
+            if !waitForChild(maxMs: 200) {
+                kill(pid, SIGKILL)
+                var status: Int32 = 0
+                _ = waitpid(pid, &status, 0)
             }
             return String(data: data, encoding: .utf8)
         }
@@ -224,18 +290,30 @@ final class ProcessDiscovery {
 
 final class SessionScanner {
     private let fm = FileManager.default
-    private let home = FileManager.default.homeDirectoryForCurrentUser
+    private let home: URL
+    private let orcaDBPathOverride: String?
+    private let openCodeDBPathOverride: String?
+
+    init(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        orcaDBPath: String? = nil,
+        openCodeDBPath: String? = nil
+    ) {
+        self.home = home
+        self.orcaDBPathOverride = orcaDBPath
+        self.openCodeDBPathOverride = openCodeDBPath
+    }
 
     /// `live` = transcript paths held open by a running agent process;
     /// `claudeCwdCounts` = encoded-project-dir → number of claude processes
     /// with that cwd (the fallback when claude exposes no open transcript).
     /// Together they are the sole source of truth for isRunning.
-    func scan(live: Set<String>, claudeCwdCounts: [String: Int], openCodeAlive: Bool = false) -> [AgentSession] {
-        let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < 6 * 3600 }
-        let orcaSessions = scanOrca().filter(recent)
+    func scan(live: Set<String>, claudeCwdCounts: [String: Int], openCodeAlive: Bool = false, now: Date = Date()) -> [AgentSession] {
+        let recent: (AgentSession) -> Bool = { $0.isLive || now.timeIntervalSince($0.lastModified) < 6 * 3600 }
+        let orcaSessions = scanOrca(now: now).filter(recent)
         let orcaNativeIDs = Set(orcaSessions.map(\.threadID).filter { !$0.isEmpty })
         let orcaCodexTimes = orcaSessions.filter { $0.kind == .codex }.map(\.lastModified)
-        let terminalCodex = groupCodex(scanCodex(live: live).filter(recent)).filter { sess in
+        let terminalCodex = groupCodex(scanCodex(live: live, now: now).filter(recent)).filter { sess in
             if orcaNativeIDs.contains(sess.threadID) { return false }
             // Avoid showing duplicate Codex row when Orca already tracks the same session
             if orcaCodexTimes.contains(where: { abs($0.timeIntervalSince(sess.lastModified)) < 300 }) {
@@ -243,9 +321,9 @@ final class SessionScanner {
             }
             return true
         }
-        let standaloneAgy = scanStandaloneAntigravity(excludingIDs: orcaNativeIDs).filter(recent)
-        let openCodeSessions = scanOpenCode(processAlive: openCodeAlive, excludingIDs: orcaNativeIDs).filter(recent)
-        let terminalClaude = scanClaude(live: live, cwdCounts: claudeCwdCounts).filter(recent)
+        let standaloneAgy = scanStandaloneAntigravity(excludingIDs: orcaNativeIDs, now: now).filter(recent)
+        let openCodeSessions = scanOpenCode(processAlive: openCodeAlive, excludingIDs: orcaNativeIDs, now: now).filter(recent)
+        let terminalClaude = scanClaude(live: live, cwdCounts: claudeCwdCounts, now: now).filter(recent)
         var sessions = orcaSessions + standaloneAgy + openCodeSessions + terminalClaude + terminalCodex
         sessions.sort {
             if $0.anyAttention != $1.anyAttention { return $0.anyAttention }
@@ -256,8 +334,8 @@ final class SessionScanner {
     }
 
     /// Scans standalone OpenCode sessions under ~/.local/share/opencode/opencode.db in read-only mode.
-    private func scanOpenCode(processAlive: Bool, excludingIDs: Set<String>) -> [AgentSession] {
-        let dbPath = home
+    func scanOpenCode(processAlive: Bool, excludingIDs: Set<String>, now: Date = Date()) -> [AgentSession] {
+        let dbPath = openCodeDBPathOverride ?? home
             .appendingPathComponent(".local/share/opencode/opencode.db")
             .path
         guard fm.fileExists(atPath: dbPath) else { return [] }
@@ -320,7 +398,6 @@ final class SessionScanner {
         }
 
         var out: [AgentSession] = []
-        let now = Date()
         while sqlite3_step(stmt) == SQLITE_ROW {
             let sid = colStr(0)
             if excludingIDs.contains(sid) { continue }
@@ -375,14 +452,13 @@ final class SessionScanner {
     }
 
     /// Scans standalone Antigravity Desktop, IDE, and CLI sessions under ~/.gemini/antigravity*/brain/.
-    private func scanStandaloneAntigravity(excludingIDs: Set<String>) -> [AgentSession] {
+    func scanStandaloneAntigravity(excludingIDs: Set<String>, now: Date = Date()) -> [AgentSession] {
         let roots: [(rel: String, label: String)] = [
             (".gemini/antigravity/brain", "AGY Desktop"),
             (".gemini/antigravity-ide/brain", "AGY IDE"),
             (".gemini/antigravity-cli/brain", "AGY CLI"),
         ]
         var out: [AgentSession] = []
-        let now = Date()
         for (rel, label) in roots {
             let brainRoot = home.appendingPathComponent(rel)
             guard let convDirs = try? fm.contentsOfDirectory(
@@ -422,8 +498,8 @@ final class SessionScanner {
 
     /// Reads Orca's local SQLite session store in read-only mode to discover
     /// AGY (Antigravity), Grok, Codex, and Claude sessions running inside Orca.
-    private func scanOrca() -> [AgentSession] {
-        let dbPath = home
+    func scanOrca(now: Date = Date()) -> [AgentSession] {
+        let dbPath = orcaDBPathOverride ?? home
             .appendingPathComponent("Library/Application Support/orca/agent-session-domain.db")
             .path
         guard fm.fileExists(atPath: dbPath) else { return [] }
@@ -556,15 +632,15 @@ final class SessionScanner {
     }
 
     /// Strips markdown headings, bold markers, code fences, and newlines for crisp speech-bubble previews.
-    private func cleanMarkdownPreview(_ raw: String) -> String {
+    func cleanMarkdownPreview(_ raw: String) -> String {
         var s = raw
             .replacingOccurrences(of: #"```[\s\S]*?```"#, with: " [代码] ", options: .regularExpression)
             .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^#{1,6}\s*"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^[-*>]\s*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "__", with: "")
             .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: #"(?m)^#{1,6}\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^[-*>]\s*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: "---", with: " ")
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -573,8 +649,10 @@ final class SessionScanner {
     }
 
     /// Fold Codex subagent rollouts under their root thread as children.
-    private func groupCodex(_ nodes: [AgentSession]) -> [AgentSession] {
-        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.threadID, $0) })
+    func groupCodex(_ nodes: [AgentSession]) -> [AgentSession] {
+        let byID = Dictionary(nodes.map { ($0.threadID, $0) }, uniquingKeysWith: { a, b in
+            a.lastModified >= b.lastModified ? a : b
+        })
         func rootKey(_ n: AgentSession) -> String {
             var cur = n, hops = 0
             while let p = cur.parentID, hops < 10 {
@@ -603,7 +681,7 @@ final class SessionScanner {
         return out
     }
 
-    private func scanClaude(live: Set<String>, cwdCounts: [String: Int]) -> [AgentSession] {
+    func scanClaude(live: Set<String>, cwdCounts: [String: Int], now: Date = Date()) -> [AgentSession] {
         var out: [AgentSession] = []
         let root = home.appendingPathComponent(".claude/projects")
         guard let projects = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return out }
@@ -626,32 +704,32 @@ final class SessionScanner {
                 sess.prompt = info.prompt
                 sess.lastActivity = info.activity
                 sess.isLive = live.contains(f.path) || idx < liveByCwd
-                sess.children = claudeSubagents(sessionFile: f, parentLive: sess.isLive)
+                sess.children = claudeSubagents(sessionFile: f, parentLive: sess.isLive, now: now)
                 out.append(sess)
             }
         }
         return out
     }
 
-    private func scanCodex(live: Set<String>) -> [AgentSession] {
+    func scanCodex(live: Set<String>, now: Date = Date()) -> [AgentSession] {
         var out: [AgentSession] = []
         let root = home.appendingPathComponent(".codex/sessions")
         guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return out }
         for case let f as URL in en where f.pathExtension == "jsonl" {
             guard let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
             // Skip old files early to avoid reading them
-            if Date().timeIntervalSince(mtime) > 6 * 3600 { continue }
+            if now.timeIntervalSince(mtime) > 6 * 3600 { continue }
             let meta = codexMeta(of: f)
             let info = tailInfo(of: f)
             // Use REAL last message timestamp (info.activity) instead of file mtime,
             // so merely clicking/viewing an old Codex thread never marks it as active!
             let realTime = info.activity ?? mtime
-            if Date().timeIntervalSince(realTime) > 6 * 3600 && !live.contains(f.path) { continue }
+            if now.timeIntervalSince(realTime) > 6 * 3600 && !live.contains(f.path) { continue }
             var sess = AgentSession(id: f.path, kind: .codex, title: meta.title,
                                     snippet: cleanMarkdownPreview(info.snippet), model: info.model, lastModified: realTime)
             sess.prompt = info.prompt
             // Support both CLI Codex (open fd) and Codex Desktop (recent REAL message activity)
-            sess.isLive = live.contains(f.path) || (info.activity.map { Date().timeIntervalSince($0) < 25 } ?? false)
+            sess.isLive = live.contains(f.path) || (info.activity.map { now.timeIntervalSince($0) < 25 } ?? false)
             sess.lastActivity = info.activity
             sess.threadID = meta.id
             sess.parentID = meta.parentID
@@ -662,13 +740,13 @@ final class SessionScanner {
     }
 
     /// Claude Code subagent transcripts live in <proj>/<session-uuid>/subagents/agent-*.jsonl
-    private func claudeSubagents(sessionFile f: URL, parentLive: Bool) -> [AgentSession] {
+    private func claudeSubagents(sessionFile f: URL, parentLive: Bool, now: Date = Date()) -> [AgentSession] {
         let dir = f.deletingPathExtension().appendingPathComponent("subagents")
         guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
         var kids: [AgentSession] = []
         for c in files where c.pathExtension == "jsonl" {
             guard let mtime = (try? c.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                  Date().timeIntervalSince(mtime) < 6 * 3600 else { continue }
+                  now.timeIntervalSince(mtime) < 6 * 3600 else { continue }
             let info = tailInfo(of: c)
             var kid = AgentSession(id: c.path, kind: .claude, title: "subagent",
                                    snippet: info.snippet, model: info.model, lastModified: mtime)
@@ -703,9 +781,15 @@ final class SessionScanner {
         return f
     }()
 
+    private static let isoParserNoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     /// Read the tail of a jsonl transcript: last human-readable text + model
     /// name + timestamp of the last conversational (user/assistant) entry.
-    private func tailInfo(of file: URL) -> (snippet: String, model: String, prompt: String, activity: Date?) {
+    func tailInfo(of file: URL) -> (snippet: String, model: String, prompt: String, activity: Date?) {
         guard let fh = try? FileHandle(forReadingFrom: file) else { return ("", "", "", nil) }
         defer { try? fh.close() }
         let size = (try? fh.seekToEnd()) ?? 0
@@ -733,7 +817,7 @@ final class SessionScanner {
                     let isCodexMsg = (ty == "event_msg" && (pType == "user_message" || pType == "agent_message"))
                         || (ty == "response_item" && pType == "message")
                     if isClaudeMsg || isCodexMsg {
-                        activity = Self.isoParser.date(from: ts)
+                        activity = Self.isoParser.date(from: ts) ?? Self.isoParserNoFrac.date(from: ts)
                     }
                 }
             }
@@ -997,8 +1081,11 @@ enum BuddyArt {
         let pal = palette(variant: variant)
         let s = CGFloat(abs(variant) % 6) * 1.9
         let isStopped = (mood == .idle || mood == .sleeping)
-        let alpha: CGFloat = isStopped ? 0.42 : 1.0
-        ctx.setAlpha(alpha)
+        if isStopped {
+            ctx.setAlpha(0.42)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.setAlpha(1.0)
+        }
 
         let bounce: CGFloat
         let tilt: CGFloat
@@ -1205,6 +1292,9 @@ enum BuddyArt {
             ctx.strokePath()
         }
 
+        if isStopped {
+            ctx.endTransparencyLayer()
+        }
         ctx.restoreGState()
     }
 }
@@ -1338,11 +1428,38 @@ final class SessionListController: NSViewController {
             }
         }
     }
+    var doneSessionIDs: Set<String> = [] {
+        didSet {
+            if doneSessionIDs != oldValue {
+                let fp = makeFingerprint(sessions)
+                if fp != lastFingerprint {
+                    lastFingerprint = fp
+                    rebuild()
+                    onLayoutChange?()
+                }
+            }
+        }
+    }
+    var variantOverrides: [String: Int] = [:] {
+        didSet {
+            if variantOverrides != oldValue {
+                let fp = makeFingerprint(sessions)
+                if fp != lastFingerprint {
+                    lastFingerprint = fp
+                    rebuild()
+                    onLayoutChange?()
+                }
+            }
+        }
+    }
     var onLayoutChange: (() -> Void)?
     var onSelectSession: ((AgentSession) -> Void)?
     private let outerStack = NSStackView()
     private let scrollView = NSScrollView()
     private let feedStack = NSStackView()
+    var debugScrollView: NSScrollView { scrollView }
+    var debugOuterStack: NSStackView { outerStack }
+    var debugFeedStack: NSStackView { feedStack }
     private var scrollHeightConstraint: NSLayoutConstraint?
     private var icons: [BuddyIconView] = []
     private var typingViews: [TypingDotsView] = []
@@ -1351,7 +1468,7 @@ final class SessionListController: NSViewController {
     private var expandedIDs = Set<String>()
     private var lastFingerprint = ""
     private let rowWidth: CGFloat = 436
-    private let maxFeedHeight: CGFloat = 340
+    let maxFeedHeight: CGFloat = 340
 
     func setPanelVisible(_ visible: Bool) {
         isPanelVisible = visible
@@ -1381,9 +1498,11 @@ final class SessionListController: NSViewController {
     private func makeFingerprint(_ list: [AgentSession]) -> String {
         let base = list.prefix(8).map { s in
             let bucket = Int(Date().timeIntervalSince(s.lastModified) / 60)
-            return "\(s.id)|\(s.anyAttention)|\(s.anyBusy)|\(s.anyLive)|\(s.snippet)|\(s.title)|\(bucket)"
+            let v = variantOverrides[s.id] ?? BuddyArt.variant(for: s.id)
+            return "\(s.id)|\(s.anyAttention)|\(s.anyBusy)|\(s.anyLive)|\(s.snippet)|\(s.title)|\(bucket)|\(v)"
         }.joined(separator: ";")
-        return "\(panelMode.rawValue)#\(chatFeed.count)#\(base)"
+        let doneKey = doneSessionIDs.sorted().joined(separator: ",")
+        return "\(panelMode.rawValue)#\(chatFeed.count)#\(doneKey)#\(base)"
     }
 
     override func loadView() {
@@ -1515,11 +1634,11 @@ final class SessionListController: NSViewController {
                 }
             }
         } else {
-            // Mode 1: Active Only — only truly active (working / attention / live < 3m) sessions
+            // Mode 1: Active Only — active (working / attention / unacknowledged done / live < 3m) sessions
             let activeOrJustFinished = sessions.filter { s in
-                s.anyAttention || s.anyBusy || (s.anyLive && now.timeIntervalSince(s.effectiveLastModified) < 3 * 60)
+                s.anyAttention || s.anyBusy || doneSessionIDs.contains(s.id) || (s.anyLive && now.timeIntervalSince(s.effectiveLastModified) < 3 * 60)
             }
-            var chatSessions = Array(activeOrJustFinished.prefix(4))
+            var chatSessions = Array(activeOrJustFinished.prefix(6))
             if chatSessions.isEmpty, let first = sessions.first {
                 chatSessions = [first]
             }
@@ -1600,35 +1719,13 @@ final class SessionListController: NSViewController {
     }
 
     private func activateOwnerApp(for s: AgentSession) {
-        let candidates: [String]
-        if s.isOrca {
-            candidates = ["com.stablyai.orca"]
-        } else {
-            switch s.kind {
-            case .antigravity:
-                candidates = ["com.google.antigravity", "com.google.antigravity.ide", "com.stablyai.orca", "com.apple.Terminal"]
-            case .codex:
-                candidates = ["com.openai.codex", "com.openai.chat", "com.stablyai.orca", "com.apple.Terminal"]
-            case .grok:
-                candidates = ["com.stablyai.orca", "com.apple.Terminal"]
-            case .claude:
-                candidates = ["com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
-            case .opencode:
-                candidates = ["ai.opencode.desktop", "dev.opencode.app", "com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
-            }
-        }
-        for bid in candidates {
-            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
-                app.activate()
-                return
-            }
-        }
+        AppActivation.activateOwnerApp(isOrca: s.isOrca, kind: s.kind)
     }
 
     private func restingBuddyChip(for s: AgentSession) -> NSView {
         let mini = BuddyIconView()
         mini.mood = .sleeping
-        mini.variant = BuddyArt.variant(for: s.id)
+        mini.variant = variantOverrides[s.id] ?? BuddyArt.variant(for: s.id)
         mini.translatesAutoresizingMaskIntoConstraints = false
         mini.widthAnchor.constraint(equalToConstant: 16).isActive = true
         mini.heightAnchor.constraint(equalToConstant: 16).isActive = true
@@ -1658,7 +1755,7 @@ final class SessionListController: NSViewController {
         // Left: expressive animated buddy avatar (top-aligned like WeChat/iMessage)
         let icon = BuddyIconView()
         icon.mood = isAttention ? .attention : (isWorking ? .working : .done)
-        icon.variant = BuddyArt.variant(for: s.id)
+        icon.variant = variantOverrides[s.id] ?? BuddyArt.variant(for: s.id)
         icon.translatesAutoresizingMaskIntoConstraints = false
         icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -1674,9 +1771,10 @@ final class SessionListController: NSViewController {
 
         if !s.title.isEmpty {
             let wsLbl = label(s.title, size: 9.0, color: NSColor.white.withAlphaComponent(0.62), weight: .medium)
+            wsLbl.lineBreakMode = .byTruncatingTail
             wsLbl.translatesAutoresizingMaskIntoConstraints = false
             wsLbl.setContentHuggingPriority(.required, for: .horizontal)
-            wsLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            wsLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let wsBox = NSView()
             wsBox.wantsLayer = true
             wsBox.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
@@ -1688,9 +1786,10 @@ final class SessionListController: NSViewController {
                 wsLbl.trailingAnchor.constraint(equalTo: wsBox.trailingAnchor, constant: -5),
                 wsLbl.topAnchor.constraint(equalTo: wsBox.topAnchor, constant: 1),
                 wsLbl.bottomAnchor.constraint(equalTo: wsBox.bottomAnchor, constant: -1),
+                wsBox.widthAnchor.constraint(lessThanOrEqualToConstant: 140),
             ])
             wsBox.setContentHuggingPriority(.required, for: .horizontal)
-            wsBox.setContentCompressionResistancePriority(.required, for: .horizontal)
+            wsBox.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
             senderViews.append(wsBox)
         }
 
@@ -1811,6 +1910,239 @@ final class SessionListController: NSViewController {
     }
 }
 
+// MARK: - App activation, state machine & shared geometry
+
+enum AppActivation {
+    static func candidateBundleIDs(isOrca: Bool, kind: AgentKind) -> [String] {
+        if isOrca {
+            return ["com.stablyai.orca"]
+        }
+        switch kind {
+        case .antigravity:
+            return ["com.google.antigravity", "com.google.antigravity.ide", "com.stablyai.orca", "com.apple.Terminal"]
+        case .codex:
+            return ["com.openai.codex", "com.openai.chat", "com.stablyai.orca", "com.apple.Terminal"]
+        case .grok:
+            return ["com.stablyai.orca", "com.apple.Terminal"]
+        case .claude:
+            return ["com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
+        case .opencode:
+            return ["ai.opencode.desktop", "dev.opencode.app", "com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
+        }
+    }
+
+    static func activateOwnerApp(isOrca: Bool, kind: AgentKind) {
+        for bid in candidateBundleIDs(isOrca: isOrca, kind: kind) {
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                app.activate()
+                return
+            }
+        }
+    }
+
+    static func isOwnerFrontmost(isOrca: Bool, kind: AgentKind) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
+        return candidateBundleIDs(isOrca: isOrca, kind: kind).contains(front)
+    }
+}
+
+struct DoneSessionInfo: Equatable {
+    let kind: AgentKind
+    let variant: Int
+    let doneAt: Date
+}
+
+final class SquadStateMachine {
+    struct ToastEvent: Equatable {
+        let sessionID: String
+        let title: String
+        let subtitle: String
+        let variant: Int
+        let isAttention: Bool
+        let isOrca: Bool
+        let kind: AgentKind
+    }
+
+    struct UpdateOutput {
+        let squad: [ActiveBuddy]
+        let variantMap: [String: Int]
+        let doneIDs: Set<String>
+        let toasts: [ToastEvent]
+        let chatFeedChanged: Bool
+        let shouldDeepHide: Bool
+    }
+
+    var wasBusyIDs = Set<String>()
+    var wasAttentionIDs = Set<String>()
+    var doneSessions: [String: DoneSessionInfo] = [:]
+    var lastActivityAt: Date? = nil
+    var chatFeed: [ChatFeedEntry] = []
+    var didSeedFeed = false
+    var lastToastSignature: [String: String] = [:]
+    var autoHideEnabled = true
+
+    func acknowledgeDone() {
+        doneSessions.removeAll()
+    }
+
+    func shouldShowToast(sessionID: String, isAttention: Bool, subtitle: String, isOwnerFrontmost: Bool) -> Bool {
+        if !isAttention && isOwnerFrontmost { return false }
+        let sig = "\(isAttention)|\(subtitle)"
+        if lastToastSignature[sessionID] == sig { return false }
+        lastToastSignature[sessionID] = sig
+        return true
+    }
+
+    func update(sessions: [AgentSession], now: Date = Date()) -> UpdateOutput {
+        var newBusyIDs = Set<String>()
+        var newAttentionIDs = Set<String>()
+        var seenInSquad = Set<String>()
+        var nextSquad: [ActiveBuddy] = []
+        var usedVariants = Set<Int>()
+        var variantMap: [String: Int] = [:]
+        var toasts: [ToastEvent] = []
+        var chatFeedChanged = false
+
+        func allocateVariant(for id: String, preferred: Int? = nil) -> Int {
+            var v = preferred ?? BuddyArt.variant(for: id)
+            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) {
+                v = alt
+            }
+            usedVariants.insert(v)
+            variantMap[id] = v
+            return v
+        }
+
+        // Track most recent activity across all sessions for 30-minute auto-hide
+        if let latest = sessions.map(\.effectiveLastModified).max() {
+            if let cur = lastActivityAt { lastActivityAt = max(cur, latest) } else { lastActivityAt = latest }
+        }
+
+        // 1. Needs Decision / Attention (highest priority!)
+        for s in sessions where s.anyAttention && seenInSquad.insert(s.id).inserted {
+            newAttentionIDs.insert(s.id)
+            newBusyIDs.insert(s.id)
+            doneSessions.removeValue(forKey: s.id)
+            let v = allocateVariant(for: s.id)
+            if nextSquad.count < 6 {
+                nextSquad.append(ActiveBuddy(id: s.id, kind: s.kind, variant: v, mood: .attention))
+            }
+            lastActivityAt = max(lastActivityAt ?? now, now)
+            if !wasAttentionIDs.contains(s.id) {
+                toasts.append(ToastEvent(
+                    sessionID: s.id,
+                    title: "\(s.kind.rawValue) 等你决断",
+                    subtitle: !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "点击切换到应用处理" : s.prompt),
+                    variant: v,
+                    isAttention: true,
+                    isOrca: s.isOrca,
+                    kind: s.kind
+                ))
+            }
+        }
+
+        // 2. Actively Working sessions
+        for s in sessions where s.anyBusy && !newAttentionIDs.contains(s.id) && seenInSquad.insert(s.id).inserted {
+            newBusyIDs.insert(s.id)
+            doneSessions.removeValue(forKey: s.id)
+            let v = allocateVariant(for: s.id)
+            if nextSquad.count < 6 {
+                nextSquad.append(ActiveBuddy(id: s.id, kind: s.kind, variant: v, mood: .working))
+            }
+            lastActivityAt = max(lastActivityAt ?? now, now)
+        }
+
+        // Seed chatFeed once on startup with up to 3 most recent real completed replies
+        if !didSeedFeed && !sessions.isEmpty {
+            didSeedFeed = true
+            let recentFinished = sessions.filter { !$0.anyBusy && !$0.snippet.isEmpty }.prefix(3).reversed()
+            for s in recentFinished {
+                chatFeed.append(ChatFeedEntry(
+                    id: "\(s.id):seed:\(Int(s.effectiveLastModified.timeIntervalSince1970))",
+                    sessionID: s.id,
+                    kind: s.kind,
+                    variant: BuddyArt.variant(for: s.id),
+                    workspace: s.title,
+                    sessionTitle: s.prompt,
+                    replyText: s.snippet,
+                    timestamp: s.effectiveLastModified,
+                    isOrca: s.isOrca
+                ))
+            }
+            chatFeedChanged = !recentFinished.isEmpty
+        }
+
+        // 3. Sessions that just transitioned from busy -> finished show happy done badge + toast + append to chatFeed
+        doneSessions = doneSessions.filter { now.timeIntervalSince($0.value.doneAt) < 30 * 60 }
+
+        let byID = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for oldID in wasBusyIDs.sorted() where !newBusyIDs.contains(oldID) {
+            if let s = byID[oldID] {
+                let v = BuddyArt.variant(for: oldID)
+                doneSessions[oldID] = DoneSessionInfo(kind: s.kind, variant: v, doneAt: now)
+                lastActivityAt = max(lastActivityAt ?? now, now)
+                let reply = !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "已完成本轮回复" : s.prompt)
+                let lastSame = chatFeed.last.map { $0.sessionID == s.id && $0.replyText == reply } ?? false
+                if !lastSame {
+                    chatFeed.append(ChatFeedEntry(
+                        id: "\(s.id):\(Int(now.timeIntervalSince1970 * 1000))",
+                        sessionID: s.id,
+                        kind: s.kind,
+                        variant: v,
+                        workspace: s.title,
+                        sessionTitle: s.prompt,
+                        replyText: reply,
+                        timestamp: now,
+                        isOrca: s.isOrca
+                    ))
+                    if chatFeed.count > 30 {
+                        chatFeed.removeFirst(chatFeed.count - 30)
+                    }
+                    chatFeedChanged = true
+                }
+                toasts.append(ToastEvent(
+                    sessionID: oldID,
+                    title: "\(s.kind.rawValue) 已完成回复",
+                    subtitle: !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "点击切换到应用查看" : s.prompt),
+                    variant: v,
+                    isAttention: false,
+                    isOrca: s.isOrca,
+                    kind: s.kind
+                ))
+            }
+        }
+
+        // Deterministic ordering of done buddies: newest doneAt first, then lexicographical ID tie-break
+        let sortedDone = doneSessions.sorted {
+            if $0.value.doneAt != $1.value.doneAt { return $0.value.doneAt > $1.value.doneAt }
+            return $0.key < $1.key
+        }
+        var shownDoneIDs = Set<String>()
+        for (id, info) in sortedDone {
+            guard seenInSquad.insert(id).inserted else { continue }
+            if nextSquad.count >= 6 { break }
+            let v = allocateVariant(for: id, preferred: info.variant)
+            nextSquad.append(ActiveBuddy(id: id, kind: info.kind, variant: v, mood: .done))
+            shownDoneIDs.insert(id)
+        }
+
+        wasBusyIDs = newBusyIDs
+        wasAttentionIDs = newAttentionIDs
+
+        let idleSeconds = lastActivityAt.map { now.timeIntervalSince($0) } ?? .infinity
+        let shouldDeepHide = autoHideEnabled && nextSquad.isEmpty && idleSeconds > 30 * 60
+
+        return UpdateOutput(
+            squad: nextSquad,
+            variantMap: variantMap,
+            doneIDs: shownDoneIDs,
+            toasts: toasts,
+            chatFeedChanged: chatFeedChanged,
+            shouldDeepHide: shouldDeepHide
+        )
+    }
+}
+
 // MARK: - Placement & Notch window content
 
 enum PlacementMode: String {
@@ -1818,6 +2150,165 @@ enum PlacementMode: String {
     case rightEdge = "rightEdge"
     case notch = "notch"
     case floating = "floating"
+}
+
+enum LayoutGeometry {
+    static func indicatorRect(
+        placement: PlacementMode,
+        squadCount: Int,
+        screenFrame s: NSRect,
+        notchWidth: CGFloat,
+        barHeight: CGFloat,
+        floatingOrigin: CGPoint?
+    ) -> NSRect {
+        let count = max(1, min(6, squadCount))
+        switch placement {
+        case .notch:
+            let wingW = CGFloat(count) * 26 + 14
+            let totalW = notchWidth + wingW * 2
+            return NSRect(x: s.midX - totalW / 2, y: s.maxY - barHeight, width: totalW, height: barHeight)
+        case .leftEdge:
+            let w: CGFloat = 46
+            let h = CGFloat(count) * 34 + 24
+            return NSRect(x: s.minX, y: s.midY - h / 2, width: w, height: h)
+        case .rightEdge:
+            let w: CGFloat = 46
+            let h = CGFloat(count) * 34 + 24
+            return NSRect(x: s.maxX - w, y: s.midY - h / 2, width: w, height: h)
+        case .floating:
+            let w = CGFloat(count) * 28 + 18
+            let h: CGFloat = 38
+            let def = CGPoint(x: s.maxX - w - 28, y: s.minY + 90)
+            let orig = floatingOrigin ?? def
+            let clampedX = max(s.minX + 8, min(s.maxX - w - 8, orig.x))
+            let clampedY = max(s.minY + 8, min(s.maxY - h - barHeight - 8, orig.y))
+            return NSRect(x: clampedX, y: clampedY, width: w, height: h)
+        }
+    }
+
+    static func buddyRects(
+        placement: PlacementMode,
+        count: Int,
+        bounds: CGRect,
+        edgeReveal: CGFloat
+    ) -> [CGRect] {
+        let isVertical = (placement == .leftEdge || placement == .rightEdge)
+        let n = min(6, max(0, count))
+        if isVertical {
+            let margin: CGFloat = 4 * edgeReveal
+            if n == 0 {
+                let idleSize: CGFloat = 26
+                let idleHidden = idleSize * 0.34 * (1.0 - edgeReveal)
+                let ix = (placement == .leftEdge)
+                    ? (idleSize / 2 - idleHidden + margin)
+                    : (bounds.width - idleSize / 2 + idleHidden - margin)
+                return [CGRect(x: ix - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)]
+            }
+            let size: CGFloat = 28
+            let gap: CGFloat = 6
+            let hiddenOffset = size * 0.34 * (1.0 - edgeReveal)
+            let centerX = (placement == .leftEdge)
+                ? (size / 2 - hiddenOffset + margin)
+                : (bounds.width - size / 2 + hiddenOffset - margin)
+            let totalH = CGFloat(n) * size + CGFloat(n - 1) * gap
+            var y = bounds.midY + totalH / 2 - size
+            var rects: [CGRect] = []
+            for _ in 0..<n {
+                rects.append(CGRect(x: centerX - size / 2, y: y, width: size, height: size))
+                y -= (size + gap)
+            }
+            return rects
+        }
+
+        if placement == .notch {
+            let size: CGFloat = 22
+            let gap: CGFloat = 4
+            let drawCount = max(1, n)
+            var x = bounds.minX + 8
+            var rects: [CGRect] = []
+            for _ in 0..<drawCount {
+                rects.append(CGRect(x: x, y: bounds.midY - size / 2 - 1, width: size, height: size))
+                x += (size + gap)
+            }
+            return rects
+        }
+
+        // Floating horizontal pill
+        if n == 0 {
+            let idleSize: CGFloat = 21
+            return [CGRect(x: bounds.midX - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)]
+        }
+        let size: CGFloat = 23
+        let gap: CGFloat = 4
+        let totalW = CGFloat(n) * size + CGFloat(n - 1) * gap
+        var x = bounds.midX - totalW / 2
+        var rects: [CGRect] = []
+        for _ in 0..<n {
+            rects.append(CGRect(x: x, y: bounds.midY - size / 2, width: size, height: size))
+            x += (size + gap)
+        }
+        return rects
+    }
+
+    static func expandedPanelRect(
+        placement: PlacementMode,
+        indicatorRect ind: NSRect,
+        screenFrame s: NSRect,
+        barHeight: CGFloat,
+        contentHeight: CGFloat,
+        expandedWidth w: CGFloat
+    ) -> NSRect {
+        let h = 8 + max(64, contentHeight) + 12
+        let maxY = max(s.minY + 12, s.maxY - barHeight - h - 12)
+        switch placement {
+        case .notch:
+            let x = max(s.minX + 12, min(s.maxX - w - 12, s.midX - w / 2))
+            let y = max(s.minY + 12, ind.minY - h - 6)
+            return NSRect(x: x, y: y, width: w, height: h)
+        case .leftEdge:
+            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.maxX + 8))
+            let y = max(s.minY + 12, min(maxY, ind.midY - h / 2))
+            return NSRect(x: x, y: y, width: w, height: h)
+        case .rightEdge:
+            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.minX - w - 8))
+            let y = max(s.minY + 12, min(maxY, ind.midY - h / 2))
+            return NSRect(x: x, y: y, width: w, height: h)
+        case .floating:
+            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.midX - w / 2))
+            let aboveY = ind.maxY + 8
+            let belowY = ind.minY - h - 8
+            let y = (belowY >= s.minY + 12) ? belowY : max(s.minY + 12, min(maxY, aboveY))
+            return NSRect(x: x, y: y, width: w, height: h)
+        }
+    }
+
+    static func toastRect(
+        placement: PlacementMode,
+        indicatorRect ind: NSRect,
+        screenFrame s: NSRect,
+        size: NSSize = NSSize(width: 264, height: 48)
+    ) -> NSRect {
+        let w = size.width, h = size.height
+        let x: CGFloat
+        let y: CGFloat
+        switch placement {
+        case .leftEdge:
+            x = ind.maxX + 10
+            y = ind.midY - h / 2
+        case .rightEdge:
+            x = ind.minX - w - 10
+            y = ind.midY - h / 2
+        case .notch:
+            x = s.midX - w / 2
+            y = ind.minY - h - 8
+        case .floating:
+            x = ind.midX - w / 2
+            y = (ind.minY - h - 8 >= s.minY + 12) ? (ind.minY - h - 8) : (ind.maxY + 8)
+        }
+        let clampedX = max(s.minX + 12, min(s.maxX - w - 12, x))
+        let clampedY = max(s.minY + 12, min(s.maxY - h - 12, y))
+        return NSRect(x: clampedX, y: clampedY, width: w, height: h)
+    }
 }
 
 enum AgentGlyphState { case inactive, running, done }
@@ -1869,42 +2360,17 @@ final class IndicatorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let items = squad.prefix(6)
-        let count = max(1, items.count)
+        let items = Array(squad.prefix(6))
         let isVertical = (placement == .leftEdge || placement == .rightEdge)
+        let rects = LayoutGeometry.buddyRects(placement: placement, count: items.count, bounds: bounds, edgeReveal: edgeReveal)
 
-        // Side-edge mode: NO clunky pill box — buddies cling directly to the screen edge,
-        // peeking 2/3 of their body out and smoothly sliding out to full body on hover!
         if isVertical {
-            let size: CGFloat = 28
-            let gap: CGFloat = 6
-            let hiddenOffset = size * 0.34 * (1.0 - edgeReveal)  // 1/3 tucked off-edge when idle, 0 when hovered
-            let margin: CGFloat = 4 * edgeReveal                  // slight extra pop inward on hover
-
-            let centerX: CGFloat
-            if placement == .leftEdge {
-                centerX = size / 2 - hiddenOffset + margin
-            } else {
-                centerX = bounds.width - size / 2 + hiddenOffset - margin
-            }
-
             if items.isEmpty {
-                let idleSize: CGFloat = 26
-                let idleHidden = idleSize * 0.34 * (1.0 - edgeReveal)
-                let ix = (placement == .leftEdge)
-                    ? (idleSize / 2 - idleHidden + margin)
-                    : (bounds.width - idleSize / 2 + idleHidden - margin)
-                let rect = CGRect(x: ix - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)
-                BuddyArt.draw(ctx, variant: 0, in: rect, mood: .sleeping, t: t)
+                BuddyArt.draw(ctx, variant: 0, in: rects[0], mood: .sleeping, t: t)
                 return
             }
-
-            let totalH = CGFloat(count) * size + CGFloat(count - 1) * gap
-            var y = bounds.midY + totalH / 2 - size
-            for buddy in items {
-                let rect = CGRect(x: centerX - size / 2, y: y, width: size, height: size)
+            for (buddy, rect) in zip(items, rects) {
                 BuddyArt.draw(ctx, variant: buddy.variant, in: rect, mood: buddy.mood, t: t)
-                y -= (size + gap)
             }
             return
         }
@@ -1924,17 +2390,11 @@ final class IndicatorView: NSView {
             NSColor.black.setFill()
             path.fill()
 
-            let size: CGFloat = 22
-            let gap: CGFloat = 4
             if items.isEmpty {
-                let rect = CGRect(x: b.minX + 8, y: b.midY - size / 2 - 1, width: size, height: size)
-                BuddyArt.draw(ctx, variant: 0, in: rect, mood: .sleeping, t: t)
+                BuddyArt.draw(ctx, variant: 0, in: rects[0], mood: .sleeping, t: t)
             } else {
-                var x = b.minX + 8
-                for buddy in items {
-                    let rect = CGRect(x: x, y: b.midY - size / 2 - 1, width: size, height: size)
+                for (buddy, rect) in zip(items, rects) {
                     BuddyArt.draw(ctx, variant: buddy.variant, in: rect, mood: buddy.mood, t: t)
-                    x += (size + gap)
                 }
             }
             return
@@ -1954,23 +2414,12 @@ final class IndicatorView: NSView {
         ctx.strokePath()
         ctx.restoreGState()
 
-        let size: CGFloat = 23
-        let gap: CGFloat = 4
-
         if items.isEmpty {
-            let idleSize: CGFloat = 21
-            let rect = CGRect(x: bounds.midX - idleSize / 2, y: bounds.midY - idleSize / 2, width: idleSize, height: idleSize)
-            BuddyArt.draw(ctx, variant: 0, in: rect, mood: .sleeping, t: t)
+            BuddyArt.draw(ctx, variant: 0, in: rects[0], mood: .sleeping, t: t)
             return
         }
-
-        // Floating horizontal pill: centered
-        let totalW = CGFloat(count) * size + CGFloat(count - 1) * gap
-        var x = bounds.midX - totalW / 2
-        for buddy in items {
-            let rect = CGRect(x: x, y: bounds.midY - size / 2, width: size, height: size)
+        for (buddy, rect) in zip(items, rects) {
             BuddyArt.draw(ctx, variant: buddy.variant, in: rect, mood: buddy.mood, t: t)
-            x += (size + gap)
         }
     }
 }
@@ -2066,12 +2515,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let toastView = ToastBubbleView()
     private var toastDismissWork: DispatchWorkItem?
     private var toastHideAt: TimeInterval? = nil
-    private var lastToastSignature: [String: String] = [:]
+    private var lastToastTarget: (isOrca: Bool, kind: AgentKind)? = nil
     private let notchView = NotchView()
     private let indicatorView = IndicatorView()
     private let scanner = SessionScanner()
     private let discovery = ProcessDiscovery()
     private let scanQueue = DispatchQueue(label: "agent-notch.scan", qos: .utility)
+    private let scanLock = NSLock()
+    private var isScanning = false
+    private var pendingScan = false
+    private var pendingIncludeProcesses = false
     private var missCounts: [String: Int] = [:]
     private let listController = SessionListController()
     private var statusItem: NSStatusItem?
@@ -2081,8 +2534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var soundMenuItem: NSMenuItem?
     private var autoHideMenuItem: NSMenuItem?
 
-    private var chatFeed: [ChatFeedEntry] = []
-    private var didSeedFeed = false
+    private let stateMachine = SquadStateMachine()
 
     private var tickTimer: Timer?
     private var tickInterval: TimeInterval = 0.20
@@ -2091,17 +2543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var orcaDebounceWork: DispatchWorkItem?
     private var openCodeWatcher: DispatchSourceFileSystemObject?
     private var openCodeDebounceWork: DispatchWorkItem?
-    private var fullScanCounter = 0
     private var cachedLive: Set<String> = []
     private var cachedCwdCounts: [String: Int] = [:]
     private var cachedOpenCodeAlive = false
 
     private var frame = 0
-    private var wasBusyIDs = Set<String>()
-    private var wasAttentionIDs = Set<String>()
-    private var doneSessions: [String: (kind: AgentKind, variant: Int, doneAt: Date)] = [:]
     private var squad: [ActiveBuddy] = []
-    private var lastActivityAt: Date? = nil
     private var isDeepHidden = false
 
     private var expanded = false
@@ -2140,6 +2587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var autoHideEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoHideEnabled, forKey: "autoHideEnabled")
+            stateMachine.autoHideEnabled = autoHideEnabled
             autoHideMenuItem?.state = autoHideEnabled ? .on : .off
             updateVisibilityForInactivity()
         }
@@ -2161,6 +2609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.hoverEnabled = (UserDefaults.standard.object(forKey: "hoverEnabled") as? Bool) ?? true
         self.soundEnabled = (UserDefaults.standard.object(forKey: "soundEnabled") as? Bool) ?? true
         self.autoHideEnabled = (UserDefaults.standard.object(forKey: "autoHideEnabled") as? Bool) ?? true
+        self.stateMachine.autoHideEnabled = self.autoHideEnabled
         if UserDefaults.standard.object(forKey: "floatingX") != nil {
             self.floatingOrigin = CGPoint(
                 x: UserDefaults.standard.double(forKey: "floatingX"),
@@ -2187,31 +2636,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let expandedWidth: CGFloat = 468
 
     private var indicatorScreenRect: NSRect {
-        let s = screen.frame
-        let count = max(1, min(6, squad.count))
-        switch placement {
-        case .notch:
-            // Seamless black wing extending smoothly from the physical notch
-            let wingW = CGFloat(count) * 26 + 14
-            let totalW = notchWidth + wingW * 2
-            return NSRect(x: s.midX - totalW / 2, y: s.maxY - barHeight, width: totalW, height: barHeight)
-        case .leftEdge:
-            let w: CGFloat = 40
-            let h = CGFloat(count) * 34 + 16
-            return NSRect(x: s.minX, y: s.midY - h / 2, width: w, height: h)
-        case .rightEdge:
-            let w: CGFloat = 40
-            let h = CGFloat(count) * 34 + 16
-            return NSRect(x: s.maxX - w, y: s.midY - h / 2, width: w, height: h)
-        case .floating:
-            let w = CGFloat(count) * 28 + 16
-            let h: CGFloat = 36
-            let def = CGPoint(x: s.maxX - w - 28, y: s.minY + 90)
-            let orig = floatingOrigin ?? def
-            let clampedX = max(s.minX + 8, min(s.maxX - w - 8, orig.x))
-            let clampedY = max(s.minY + 8, min(s.maxY - h - barHeight - 8, orig.y))
-            return NSRect(x: clampedX, y: clampedY, width: w, height: h)
-        }
+        LayoutGeometry.indicatorRect(
+            placement: placement,
+            squadCount: squad.count,
+            screenFrame: screen.frame,
+            notchWidth: notchWidth,
+            barHeight: barHeight,
+            floatingOrigin: floatingOrigin
+        )
     }
 
     private var hoverTriggerRect: NSRect {
@@ -2224,36 +2656,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func expandedFrame() -> NSRect {
-        let s = screen.frame
-        let w = expandedWidth
-        let h = 8 + max(64, listController.contentHeight) + 12
-        let ind = indicatorScreenRect
-        switch placement {
-        case .notch:
-            return NSRect(x: s.midX - w / 2, y: ind.minY - h - 6, width: w, height: h)
-        case .leftEdge:
-            let x = ind.maxX + 8
-            let y = max(s.minY + 12, min(s.maxY - barHeight - h - 12, ind.midY - h / 2))
-            return NSRect(x: x, y: y, width: w, height: h)
-        case .rightEdge:
-            let x = ind.minX - w - 8
-            let y = max(s.minY + 12, min(s.maxY - barHeight - h - 12, ind.midY - h / 2))
-            return NSRect(x: x, y: y, width: w, height: h)
-        case .floating:
-            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.midX - w / 2))
-            let aboveY = ind.maxY + 8
-            let belowY = ind.minY - h - 8
-            let y = (belowY >= s.minY + 12) ? belowY : min(s.maxY - barHeight - h - 12, aboveY)
-            return NSRect(x: x, y: y, width: w, height: h)
+        LayoutGeometry.expandedPanelRect(
+            placement: placement,
+            indicatorRect: indicatorScreenRect,
+            screenFrame: screen.frame,
+            barHeight: barHeight,
+            contentHeight: listController.contentHeight,
+            expandedWidth: expandedWidth
+        )
+    }
+
+    private func repositionWindows() {
+        notchView.barHeight = barHeight
+        let r = indicatorScreenRect
+        if !isDeepHidden {
+            indicatorWindow.setFrame(r, display: true)
+            indicatorView.needsDisplay = true
+        }
+        if expanded {
+            window.setFrame(expandedFrame(), display: true)
+        } else if !animating {
+            window.setFrame(collapsedFrame(), display: true)
         }
     }
 
     private func applyPlacement() {
+        isDragging = false
         setExpanded(false)
         notchView.placement = placement
         indicatorView.placement = placement
         indicatorWindow.ignoresMouseEvents = (placement != .floating)
-        indicatorWindow.setFrame(indicatorScreenRect, display: true)
+        let r = indicatorScreenRect
+        indicatorWindow.setFrame(r, display: true)
+        indicatorView.needsDisplay = true
         updateVisibilityForInactivity()
         if !isDeepHidden {
             indicatorWindow.orderFrontRegardless()
@@ -2267,6 +2702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         window = NSWindow(contentRect: collapsedFrame(), styleMask: .borderless, backing: .buffered, defer: false)
+        window.animationBehavior = .none
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
@@ -2281,18 +2717,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         indicatorWindow = NSPanel(contentRect: indicatorScreenRect,
                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        indicatorWindow.animationBehavior = .none
         indicatorWindow.isOpaque = false
         indicatorWindow.backgroundColor = .clear
         indicatorWindow.hasShadow = false
         indicatorWindow.level = .statusBar
         indicatorWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         indicatorWindow.ignoresMouseEvents = (placement != .floating)
+        indicatorView.autoresizingMask = [.width, .height]
         indicatorWindow.contentView = indicatorView
         indicatorView.placement = placement
 
         // Lightweight non-blocking toast notification window (auto-dismisses after 3s, never sticks)
         toastWindow = NSPanel(contentRect: NSRect(x: -10000, y: -10000, width: 1, height: 1),
                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        toastWindow.animationBehavior = .none
         toastWindow.isOpaque = false
         toastWindow.backgroundColor = .clear
         toastWindow.hasShadow = true
@@ -2302,8 +2741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toastWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         toastWindow.contentView = toastView
         toastView.onClick = { [weak self] in
-            self?.hideToast()
-            self?.focusOrca()
+            self?.activateToastTarget()
         }
 
         indicatorView.onDragMoved = { [weak self] newOrigin in
@@ -2337,8 +2775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let loc = NSEvent.mouseLocation
             let now = ProcessInfo.processInfo.systemUptime
             if self.toastWindow.isVisible, self.toastWindow.frame.contains(loc) {
-                self.hideToast()
-                self.focusOrca()
+                self.activateToastTarget()
                 return
             }
             if !self.expanded {
@@ -2444,8 +2881,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ]
             if ackApps.contains(app.bundleIdentifier ?? "") {
                 self.hideToast()
-                if !self.doneSessions.isEmpty {
-                    self.doneSessions.removeAll()
+                if !self.stateMachine.doneSessions.isEmpty {
+                    self.stateMachine.acknowledgeDone()
                     self.rebuildSquad(from: self.listController.sessions)
                 }
             }
@@ -2458,6 +2895,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.startOrcaWatcher()
             self?.startOpenCodeWatcher()
             self?.rescan(includeProcesses: true)
+        }
+
+        // Reposition windows on monitor attach/detach or resolution change
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.repositionWindows()
         }
 
         let sig = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
@@ -2583,11 +3027,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func clearChatFeed() {
-        chatFeed.removeAll()
+        stateMachine.chatFeed.removeAll()
         listController.chatFeed = []
     }
 
     @objc private func resetFloating() {
+        isDragging = false
         floatingOrigin = nil
         placement = .floating
     }
@@ -2604,53 +3049,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoHideEnabled.toggle()
     }
 
-    private var isOrcaFrontmost: Bool {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.stablyai.orca"
+    private func activateToastTarget() {
+        hideToast()
+        if let target = lastToastTarget {
+            AppActivation.activateOwnerApp(isOrca: target.isOrca, kind: target.kind)
+        } else {
+            focusOrca()
+        }
     }
 
-    private func showToast(sessionID: String, title: String, subtitle: String, variant: Int, isAttention: Bool) {
-        // Anti-disturb: if user is already looking at Orca, skip non-urgent Done toast
-        if !isAttention && isOrcaFrontmost { return }
-        // Never re-show the exact same notification for the same session
-        let sig = "\(isAttention)|\(subtitle)"
-        if lastToastSignature[sessionID] == sig { return }
-        lastToastSignature[sessionID] = sig
+    private func showToast(_ event: SquadStateMachine.ToastEvent) {
+        let ownerFrontmost = AppActivation.isOwnerFrontmost(isOrca: event.isOrca, kind: event.kind)
+        guard stateMachine.shouldShowToast(
+            sessionID: event.sessionID,
+            isAttention: event.isAttention,
+            subtitle: event.subtitle,
+            isOwnerFrontmost: ownerFrontmost
+        ) else { return }
 
+        lastToastTarget = (isOrca: event.isOrca, kind: event.kind)
         toastDismissWork?.cancel()
-        toastView.titleText = title
-        toastView.subtitleText = subtitle
-        toastView.variant = variant
-        toastView.isAttention = isAttention
+        toastView.titleText = event.title
+        toastView.subtitleText = event.subtitle
+        toastView.variant = event.variant
+        toastView.isAttention = event.isAttention
 
-        let s = screen.frame
-        let w: CGFloat = 264, h: CGFloat = 48
-        let ind = indicatorScreenRect
-        let frame: NSRect
-        switch placement {
-        case .leftEdge:
-            frame = NSRect(x: ind.maxX + 10, y: ind.midY - h / 2, width: w, height: h)
-        case .rightEdge:
-            frame = NSRect(x: ind.minX - w - 10, y: ind.midY - h / 2, width: w, height: h)
-        case .notch:
-            frame = NSRect(x: s.midX - w / 2, y: ind.minY - h - 8, width: w, height: h)
-        case .floating:
-            let x = max(s.minX + 12, min(s.maxX - w - 12, ind.midX - w / 2))
-            let y = (ind.minY - h - 8 >= s.minY + 12) ? (ind.minY - h - 8) : (ind.maxY + 8)
-            frame = NSRect(x: x, y: y, width: w, height: h)
-        }
+        let frame = LayoutGeometry.toastRect(
+            placement: placement,
+            indicatorRect: indicatorScreenRect,
+            screenFrame: screen.frame
+        )
         toastWindow.alphaValue = 1.0
         toastWindow.setFrame(frame, display: true)
         toastWindow.orderFrontRegardless()
 
-        if soundEnabled && !isOrcaFrontmost {
-            let soundName = isAttention ? NSSound.Name("Glass") : NSSound.Name("Tink")
+        if soundEnabled && !ownerFrontmost {
+            let soundName = event.isAttention ? NSSound.Name("Glass") : NSSound.Name("Tink")
             if let snd = NSSound(named: soundName) {
                 snd.volume = 0.45
                 snd.play()
             }
         }
 
-        let duration: TimeInterval = isAttention ? 5.0 : 3.0
+        let duration: TimeInterval = event.isAttention ? 5.0 : 3.0
         toastHideAt = ProcessInfo.processInfo.systemUptime + duration
         let work = DispatchWorkItem { [weak self] in self?.hideToast() }
         toastDismissWork = work
@@ -2662,26 +3103,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toastDismissWork = nil
         toastHideAt = nil
         toastWindow.alphaValue = 0
-        toastWindow.orderOut(nil)
         toastWindow.setFrame(NSRect(x: -10000, y: -10000, width: 1, height: 1), display: false)
+        toastWindow.orderOut(nil)
     }
 
     private func updateVisibilityForInactivity() {
         if !squad.isEmpty || !autoHideEnabled {
             if isDeepHidden {
                 isDeepHidden = false
+                let r = indicatorScreenRect
+                indicatorWindow.setFrame(r, display: true)
                 indicatorWindow.orderFrontRegardless()
+                indicatorView.needsDisplay = true
             }
             return
         }
-        let idleSeconds = lastActivityAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        let idleSeconds = stateMachine.lastActivityAt.map { Date().timeIntervalSince($0) } ?? .infinity
         let shouldHide = idleSeconds > 30 * 60
         if shouldHide && !isDeepHidden {
             isDeepHidden = true
             indicatorWindow.orderOut(nil)
         } else if !shouldHide && isDeepHidden {
             isDeepHidden = false
+            let r = indicatorScreenRect
+            indicatorWindow.setFrame(r, display: true)
             indicatorWindow.orderFrontRegardless()
+            indicatorView.needsDisplay = true
         }
     }
 
@@ -2724,8 +3171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             window.ignoresMouseEvents = true
             // User just viewed the panel — acknowledge & clear finished green checkmarks when closing
-            if !doneSessions.isEmpty {
-                doneSessions.removeAll()
+            if !stateMachine.doneSessions.isEmpty {
+                stateMachine.acknowledgeDone()
                 rebuildSquad(from: listController.sessions)
             }
             animatePanelLayer(open: false) { [weak self] in
@@ -2773,181 +3220,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildSquad(from sessions: [AgentSession]) {
-        var newBusyIDs = Set<String>()
-        var newAttentionIDs = Set<String>()
-        var nextSquad: [ActiveBuddy] = []
-        var usedVariants = Set<Int>()
-
-        // Track most recent activity across all sessions for 30-minute auto-hide
-        if let latest = sessions.map(\.effectiveLastModified).max() {
-            if let cur = lastActivityAt { lastActivityAt = max(cur, latest) } else { lastActivityAt = latest }
+        stateMachine.autoHideEnabled = autoHideEnabled
+        let out = stateMachine.update(sessions: sessions)
+        if out.chatFeedChanged {
+            listController.chatFeed = stateMachine.chatFeed
         }
+        listController.variantOverrides = out.variantMap
+        listController.doneSessionIDs = out.doneIDs
 
-        // 1. Needs Decision / Attention (highest priority!)
-        for s in sessions where s.anyAttention {
-            newAttentionIDs.insert(s.id)
-            newBusyIDs.insert(s.id)
-            doneSessions.removeValue(forKey: s.id)
-            var v = BuddyArt.variant(for: s.id)
-            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) { v = alt }
-            usedVariants.insert(v)
-            nextSquad.append(ActiveBuddy(id: s.id, kind: s.kind, variant: v, mood: .attention))
-            lastActivityAt = Date()
-            if !wasAttentionIDs.contains(s.id) {
-                showToast(
-                    sessionID: s.id,
-                    title: "\(s.kind.rawValue) 等你决断",
-                    subtitle: !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "点击切换到 Orca 处理" : s.prompt),
-                    variant: v,
-                    isAttention: true
-                )
+        squad = out.squad
+        let r = indicatorScreenRect
+        let shouldHide = out.shouldDeepHide
+
+        if shouldHide {
+            if !isDeepHidden {
+                isDeepHidden = true
+                indicatorWindow.orderOut(nil)
             }
-        }
-
-        // 2. Actively Working sessions
-        for s in sessions where s.anyBusy && !newAttentionIDs.contains(s.id) {
-            newBusyIDs.insert(s.id)
-            doneSessions.removeValue(forKey: s.id)
-            var v = BuddyArt.variant(for: s.id)
-            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) { v = alt }
-            usedVariants.insert(v)
-            nextSquad.append(ActiveBuddy(id: s.id, kind: s.kind, variant: v, mood: .working))
-            lastActivityAt = Date()
-        }
-
-        // Seed chatFeed once on startup with up to 3 most recent real completed replies
-        if !didSeedFeed && !sessions.isEmpty {
-            didSeedFeed = true
-            let recentFinished = sessions.filter { !$0.anyBusy && !$0.snippet.isEmpty }.prefix(3).reversed()
-            for s in recentFinished {
-                chatFeed.append(ChatFeedEntry(
-                    id: "\(s.id):seed:\(Int(s.effectiveLastModified.timeIntervalSince1970))",
-                    sessionID: s.id,
-                    kind: s.kind,
-                    variant: BuddyArt.variant(for: s.id),
-                    workspace: s.title,
-                    sessionTitle: s.prompt,
-                    replyText: s.snippet,
-                    timestamp: s.effectiveLastModified,
-                    isOrca: s.isOrca
-                ))
-            }
-            listController.chatFeed = chatFeed
-        }
-
-        // 3. Sessions that just transitioned from busy -> finished show happy done badge + toast + append to chatFeed
-        let now = Date()
-        // Expire any unacknowledged green checkmarks older than 30 minutes
-        doneSessions = doneSessions.filter { now.timeIntervalSince($0.value.doneAt) < 30 * 60 }
-
-        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
-        for oldID in wasBusyIDs where !newBusyIDs.contains(oldID) {
-            if let s = byID[oldID] {
-                let v = BuddyArt.variant(for: oldID)
-                doneSessions[oldID] = (s.kind, v, now)
-                lastActivityAt = Date()
-                let reply = !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "已完成本轮回复" : s.prompt)
-                // Append a new chat message entry to the persistent group chat feed (dedup consecutive identical)
-                let lastSame = chatFeed.last.map { $0.sessionID == s.id && $0.replyText == reply } ?? false
-                if !lastSame {
-                    chatFeed.append(ChatFeedEntry(
-                        id: "\(s.id):\(Int(Date().timeIntervalSince1970 * 1000))",
-                        sessionID: s.id,
-                        kind: s.kind,
-                        variant: v,
-                        workspace: s.title,
-                        sessionTitle: s.prompt,
-                        replyText: reply,
-                        timestamp: Date(),
-                        isOrca: s.isOrca
-                    ))
-                    if chatFeed.count > 30 {
-                        chatFeed.removeFirst(chatFeed.count - 30)
-                    }
-                    listController.chatFeed = chatFeed
-                }
-                showToast(
-                    sessionID: oldID,
-                    title: "\(s.kind.rawValue) 已完成回复",
-                    subtitle: !s.snippet.isEmpty ? s.snippet : (s.prompt.isEmpty ? "点击切换到 Orca 查看" : s.prompt),
-                    variant: v,
-                    isAttention: false
-                )
-            }
-        }
-        for (id, info) in doneSessions {
-            if nextSquad.count >= 6 { break }
-            var v = info.variant
-            if usedVariants.contains(v), let alt = (0..<6).first(where: { !usedVariants.contains($0) }) { v = alt }
-            usedVariants.insert(v)
-            nextSquad.append(ActiveBuddy(id: id, kind: info.kind, variant: v, mood: .done))
-        }
-
-        wasBusyIDs = newBusyIDs
-        wasAttentionIDs = newAttentionIDs
-        squad = nextSquad
-        indicatorView.squad = nextSquad
-        updateVisibilityForInactivity()
-        if !isDragging && !isDeepHidden {
-            let r = indicatorScreenRect
-            if indicatorWindow.frame != r {
+            indicatorView.squad = out.squad
+        } else {
+            let wasHidden = isDeepHidden
+            isDeepHidden = false
+            let dragBlocked = (placement == .floating && isDragging)
+            if !dragBlocked && (wasHidden || indicatorWindow.frame != r) {
                 indicatorWindow.setFrame(r, display: true)
             }
+            if wasHidden {
+                indicatorWindow.orderFrontRegardless()
+            }
+            // Assign squad AFTER resizing indicatorWindow so draw() always uses fresh bounds
+            indicatorView.squad = out.squad
+            indicatorView.needsDisplay = true
+            if expanded {
+                let ef = expandedFrame()
+                if window.frame != ef {
+                    window.setFrame(ef, display: true)
+                }
+            }
+        }
+
+        for event in out.toasts {
+            showToast(event)
         }
     }
 
     private func rescan(includeProcesses: Bool) {
+        scanLock.lock()
+        if isScanning {
+            pendingScan = true
+            pendingIncludeProcesses = pendingIncludeProcesses || includeProcesses
+            scanLock.unlock()
+            return
+        }
+        isScanning = true
+        scanLock.unlock()
+
         scanQueue.async { [weak self] in
-            autoreleasepool {
+            var nextInclude = includeProcesses
+            while true {
                 guard let self else { return }
-                if includeProcesses {
-                    var seen = Set<String>()
-                    var cwdIndex: [String: Int] = [:]
-                    var openCodeFound = false
-                    for snap in self.discovery.liveTranscripts() {
-                        if snap.kind == .opencode {
-                            openCodeFound = true
-                        } else if let path = snap.transcriptPath {
-                            seen.insert(path)
-                        } else if snap.kind == .claude, let cwd = snap.cwd {
-                            let encoded = cwd.replacingOccurrences(of: "/", with: "-")
-                            let i = cwdIndex[encoded, default: 0]
-                            cwdIndex[encoded] = i + 1
-                            seen.insert("cwd#\(encoded)#\(i)")
+                autoreleasepool {
+                    if nextInclude {
+                        var seen = Set<String>()
+                        var cwdIndex: [String: Int] = [:]
+                        var openCodeFound = false
+                        for snap in self.discovery.liveTranscripts() {
+                            if snap.kind == .opencode {
+                                openCodeFound = true
+                            } else if let path = snap.transcriptPath {
+                                seen.insert(path)
+                            } else if snap.kind == .claude, let cwd = snap.cwd {
+                                let encoded = cwd.replacingOccurrences(of: "/", with: "-")
+                                let i = cwdIndex[encoded, default: 0]
+                                cwdIndex[encoded] = i + 1
+                                seen.insert("cwd#\(encoded)#\(i)")
+                            }
                         }
-                    }
-                    self.cachedOpenCodeAlive = openCodeFound
-                    for p in seen { self.missCounts[p] = 0 }
-                    for (p, n) in self.missCounts where !seen.contains(p) {
-                        if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
-                    }
-                    var live = Set<String>()
-                    var cwdCounts: [String: Int] = [:]
-                    for key in self.missCounts.keys {
-                        if key.hasPrefix("cwd#") {
-                            let encoded = String(key.dropFirst(4).split(separator: "#")[0])
-                            cwdCounts[encoded, default: 0] += 1
-                        } else {
-                            live.insert(key)
+                        self.cachedOpenCodeAlive = openCodeFound
+                        for p in seen { self.missCounts[p] = 0 }
+                        for (p, n) in self.missCounts where !seen.contains(p) {
+                            if n + 1 >= 2 { self.missCounts.removeValue(forKey: p) } else { self.missCounts[p] = n + 1 }
                         }
+                        var live = Set<String>()
+                        var cwdCounts: [String: Int] = [:]
+                        for key in self.missCounts.keys {
+                            if key.hasPrefix("cwd#") {
+                                let encoded = String(key.dropFirst(4).split(separator: "#")[0])
+                                cwdCounts[encoded, default: 0] += 1
+                            } else {
+                                live.insert(key)
+                            }
+                        }
+                        self.cachedLive = live
+                        self.cachedCwdCounts = cwdCounts
                     }
-                    self.cachedLive = live
-                    self.cachedCwdCounts = cwdCounts
+                    let result = self.scanner.scan(
+                        live: self.cachedLive,
+                        claudeCwdCounts: self.cachedCwdCounts,
+                        openCodeAlive: self.cachedOpenCodeAlive
+                    )
+                    DispatchQueue.main.async {
+                        self.listController.sessions = result
+                        self.rebuildSquad(from: result)
+                        if !self.expanded, !self.animating {
+                            if self.window.frame != self.collapsedFrame() {
+                                self.window.setFrame(self.collapsedFrame(), display: true)
+                            }
+                        }
+                        self.updateTickCadence()
+                    }
                 }
-                let result = self.scanner.scan(
-                    live: self.cachedLive,
-                    claudeCwdCounts: self.cachedCwdCounts,
-                    openCodeAlive: self.cachedOpenCodeAlive
-                )
-                DispatchQueue.main.async {
-                    self.listController.sessions = result
-                    self.rebuildSquad(from: result)
-                    if !self.expanded, !self.animating {
-                        if self.window.frame != self.collapsedFrame() {
-                            self.window.setFrame(self.collapsedFrame(), display: true)
-                        }
-                    }
-                    self.updateTickCadence()
+                self.scanLock.lock()
+                if self.pendingScan {
+                    nextInclude = self.pendingIncludeProcesses
+                    self.pendingScan = false
+                    self.pendingIncludeProcesses = false
+                    self.scanLock.unlock()
+                } else {
+                    self.isScanning = false
+                    self.scanLock.unlock()
+                    break
                 }
             }
         }
@@ -2990,7 +3382,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Intentional hover-to-open (skip when deep-hidden after 30m inactivity)
-        if hoverEnabled, !animating, !isDragging, !isDeepHidden {
+        let activeDrag = (placement == .floating && isDragging)
+        if hoverEnabled, !animating, !activeDrag, !isDeepHidden {
             let now = ProcessInfo.processInfo.systemUptime
             if !expanded {
                 if hoverTriggerRect.contains(loc) {
@@ -3038,6 +3431,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if TESTING
+TestRunner.runAll()
+#else
 // Debug: `./AgentNotch --scan` prints one discovery + scan cycle and exits.
 if CommandLine.arguments.contains("--scan") {
     let snaps = ProcessDiscovery().liveTranscripts()
@@ -3061,3 +3457,4 @@ let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
+#endif

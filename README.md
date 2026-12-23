@@ -43,6 +43,14 @@ swiftc -O main.swift -lsqlite3 -o OrcaAgentNotch
 ./OrcaAgentNotch --scan
 ```
 
+### 自动化测试
+
+每次修改代码或部署前，请先运行一键测试脚本（包含核心逻辑、SQLite/JSONL 夹具扫描、状态机生命周期、离屏渲染防裁切、WindowServer 同步回归、子进程超时/僵尸/FD 泄漏检查及 `--scan` 冒烟测试）：
+
+```sh
+./test.sh
+```
+
 ## 开源协议
 
 MIT License — 详见 [LICENSE](LICENSE)。本项目基于 [realfishsam/agent-notch](https://github.com/realfishsam/agent-notch) 二次开发。
