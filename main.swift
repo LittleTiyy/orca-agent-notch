@@ -133,26 +133,26 @@ final class ProcessDiscovery {
         return chunks
     }
 
-    private func isClaude(_ command: String) -> Bool {
+    func isClaude(_ command: String) -> Bool {
         let lowered = command.lowercased()
         if lowered.contains("/.local/bin/claude") { return true }
         guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
         return first == "claude" || first.hasSuffix("/claude")
     }
 
-    private func isCodex(_ command: String) -> Bool {
+    func isCodex(_ command: String) -> Bool {
         let lowered = command.lowercased()
         guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
         return first == "codex" || first.hasSuffix("/codex") || lowered.contains("/codex/codex")
     }
 
-    private func isOpenCode(_ command: String) -> Bool {
+    func isOpenCode(_ command: String) -> Bool {
         let lowered = command.lowercased()
         guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
         return first == "opencode" || first.hasSuffix("/opencode") || lowered.contains("/.opencode/bin/opencode")
     }
 
-    private func workingDirectory(from lsof: String) -> String? {
+    func workingDirectory(from lsof: String) -> String? {
         let lines = lsof.split(whereSeparator: \.isNewline).map(String.init)
         for i in lines.indices where lines[i] == "fcwd" && lines.indices.contains(i + 1) {
             let next = lines[i + 1]
@@ -171,7 +171,7 @@ final class ProcessDiscovery {
         }
     }
 
-    private func bestClaudeTranscript(in lsof: String, cwd: String?) -> String? {
+    func bestClaudeTranscript(in lsof: String, cwd: String?) -> String? {
         let all = paths(in: lsof, containing: "/.claude/projects/")
         // a claude process can hold several project transcripts open; prefer
         // the one whose encoded project dir matches the process cwd
@@ -182,7 +182,7 @@ final class ProcessDiscovery {
         return all.first
     }
 
-    private func bestCodexTranscript(in lsof: String) -> String? {
+    func bestCodexTranscript(in lsof: String) -> String? {
         // rollout filenames embed a timestamp, so the max name is the newest
         paths(in: lsof, containing: "/.codex/sessions/").max {
             URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent

@@ -65,6 +65,10 @@ private func cgWindowInfo(for windowNumber: Int) -> [String: Any]? {
     return list.first { ($0[kCGWindowNumber as String] as? Int) == windowNumber }
 }
 
+private func normalizePath(_ p: String) -> String {
+    p.hasPrefix("/private/var/") ? String(p.dropFirst("/private".count)) : p
+}
+
 private func openFDCount() -> Int {
     guard let entries = try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd") else { return -1 }
     return entries.count
@@ -395,6 +399,143 @@ enum TestRunner {
             suite.expectEqual(grouped.first?.id, "r2", "newest duplicate should win")
             suite.expectEqual(grouped.first?.children.count, 1, "child should attach to root")
             suite.expect(grouped.first?.children.first?.isLive == true, "child should inherit parent liveness")
+        }
+
+        suite.run("2.4 SessionScanner.scan cross-source dedup, 6h filter & global sort") {
+            let scanHome = tempRoot.appendingPathComponent("scan-home-\(UUID().uuidString)")
+            let codexDir = scanHome.appendingPathComponent(".codex/sessions/2026/12/25")
+            try fm.createDirectory(at: codexDir, withIntermediateDirectories: true)
+
+            let now = Date()
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+            let selfPid = Int32(getpid())
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+            let orcaDB = scanHome.appendingPathComponent("orca-scan.db").path
+            try execSQL(orcaDB, """
+            CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT, adopted_native_id TEXT);
+            CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, derived_turn_item_id TEXT, last_activity_at INTEGER);
+            CREATE TABLE journal_items (session_id TEXT, sequence INTEGER, kind TEXT, message_role TEXT, lifecycle_state TEXT, turn_completed_at INTEGER, payload_json TEXT);
+
+            INSERT INTO agent_session_records VALUES ('s-agy-attn', '{"provider":"antigravity","conversationName":"Attn","location":{"workspaceId":"ws::/tmp/w1"},"lease":{"claimStatus":"live","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'native-agy-1');
+            INSERT INTO journal_chat_state VALUES ('s-agy-attn', 'turn-a', \(nowMs));
+            INSERT INTO journal_items VALUES ('s-agy-attn', 1, 'tool', 'assistant', 'running', 0, '{"tool":"ask_question"}');
+
+            INSERT INTO agent_session_records VALUES ('s-codex-1', '{"provider":"codex","conversationName":"Cx","location":{"workspaceId":"ws::/tmp/w2"},"lease":{"claimStatus":"live","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'native-codex-1');
+            INSERT INTO journal_chat_state VALUES ('s-codex-1', '', \(nowMs - 100_000));
+            INSERT INTO journal_items VALUES ('s-codex-1', 1, 'message', 'assistant', 'done', \(nowMs - 100_000), '{"body":{"text":"Orca codex"}}');
+
+            INSERT INTO agent_session_records VALUES ('s-oc-1', '{"provider":"opencode","conversationName":"OC","location":{"workspaceId":"ws::/tmp/w3"},"lease":{"claimStatus":"live","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'native-oc-1');
+            INSERT INTO journal_chat_state VALUES ('s-oc-1', '', \(nowMs - 200_000));
+            INSERT INTO journal_items VALUES ('s-oc-1', 1, 'message', 'assistant', 'done', \(nowMs - 200_000), '{"body":{"text":"Orca opencode"}}');
+            """)
+
+            let ocDB = scanHome.appendingPathComponent("opencode-scan.db").path
+            try execSQL(ocDB, """
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_archived INTEGER, parent_id TEXT, time_updated INTEGER);
+            CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, time_updated INTEGER, data TEXT);
+
+            INSERT INTO session VALUES ('native-oc-1', '/tmp/w3', 'Dup OC', '{}', NULL, NULL, \(nowMs - 40_000));
+            INSERT INTO message VALUES ('m1', 'native-oc-1', \(nowMs - 40_000), \(nowMs - 40_000), '{"role":"assistant","time":{"completed":\(nowMs - 40_000)},"finish":"stop"}');
+            INSERT INTO part VALUES ('p1', 'native-oc-1', \(nowMs - 40_000), '{"type":"text","text":"Dup"}');
+
+            INSERT INTO session VALUES ('oc-standalone-2', '/tmp/w4', 'Solo OC', '{}', NULL, NULL, \(nowMs - 50_000));
+            INSERT INTO message VALUES ('m2', 'oc-standalone-2', \(nowMs - 50_000), \(nowMs - 50_000), '{"role":"assistant","time":{"completed":\(nowMs - 50_000)},"finish":"stop"}');
+            INSERT INTO part VALUES ('p2', 'oc-standalone-2', \(nowMs - 50_000), '{"type":"text","text":"Standalone OC"}');
+            """)
+
+            func writeCodex(name: String, threadID: String, ageSeconds: TimeInterval, text: String) throws {
+                let url = codexDir.appendingPathComponent(name)
+                let tsDate = now.addingTimeInterval(-ageSeconds)
+                let lines = [
+                    #"{"type":"session_meta","payload":{"id":"\#(threadID)","cwd":"/tmp/cx-ws"}}"#,
+                    #"{"type":"response_item","timestamp":"\#(iso.string(from: tsDate))","payload":{"type":"message","content":[{"type":"text","text":"\#(text)"}]}}"#,
+                ].joined(separator: "\n")
+                try lines.write(to: url, atomically: true, encoding: .utf8)
+                try fm.setAttributes([.modificationDate: tsDate], ofItemAtPath: url.path)
+            }
+
+            try writeCodex(name: "rollout-dup-id.jsonl", threadID: "native-codex-1", ageSeconds: 1000, text: "Dup id")
+            try writeCodex(name: "rollout-dup-time.jsonl", threadID: "other-codex-near", ageSeconds: 150, text: "Dup time")
+            try writeCodex(name: "rollout-keep.jsonl", threadID: "codex-standalone-keep", ageSeconds: 900, text: "Keep me")
+            try writeCodex(name: "rollout-old.jsonl", threadID: "codex-old-8h", ageSeconds: 8 * 3600, text: "Too old")
+
+            let scanner = SessionScanner(home: scanHome, orcaDBPath: orcaDB, openCodeDBPath: ocDB)
+            let results = scanner.scan(live: [], claudeCwdCounts: [:], openCodeAlive: true, now: now)
+            let keepPath = normalizePath(codexDir.appendingPathComponent("rollout-keep.jsonl").path)
+            suite.expectEqual(
+                results.map { normalizePath($0.id) },
+                ["orca:s-agy-attn", "opencode:oc-standalone-2", "orca:s-codex-1", "orca:s-oc-1", keepPath],
+                "cross-source dedup, 6h filter, and global sort order must match"
+            )
+        }
+
+        suite.run("2.5 scanClaude & scanStandaloneAntigravity offline directory fixtures") {
+            let home2 = tempRoot.appendingPathComponent("home2-\(UUID().uuidString)")
+            let now = Date()
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+            let claudeProj = home2.appendingPathComponent(".claude/projects/-tmp-myproj")
+            let subDir = claudeProj.appendingPathComponent("sess-new/subagents")
+            try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+            let sessNew = claudeProj.appendingPathComponent("sess-new.jsonl")
+            let sessOld = claudeProj.appendingPathComponent("sess-old.jsonl")
+            let subRecent = subDir.appendingPathComponent("agent-recent.jsonl")
+            let subStale = subDir.appendingPathComponent("agent-stale.jsonl")
+
+            let lineNew = #"{"type":"assistant","timestamp":"\#(iso.string(from: now.addingTimeInterval(-10)))","message":{"model":"claude-sonnet-4","content":[{"type":"text","text":"Latest claude"}]}}"#
+            let lineOld = #"{"type":"assistant","timestamp":"\#(iso.string(from: now.addingTimeInterval(-120)))","message":{"model":"claude-sonnet-4","content":[{"type":"text","text":"Older claude"}]}}"#
+            let lineSubRecent = #"{"type":"user","timestamp":"\#(iso.string(from: now.addingTimeInterval(-20)))","message":{"content":"Check tests"}}"#
+            let lineSubStale = #"{"type":"user","timestamp":"\#(iso.string(from: now.addingTimeInterval(-7 * 3600)))","message":{"content":"Old task"}}"#
+
+            try lineNew.write(to: sessNew, atomically: true, encoding: .utf8)
+            try lineOld.write(to: sessOld, atomically: true, encoding: .utf8)
+            try lineSubRecent.write(to: subRecent, atomically: true, encoding: .utf8)
+            try lineSubStale.write(to: subStale, atomically: true, encoding: .utf8)
+
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: sessNew.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-120)], ofItemAtPath: sessOld.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: subRecent.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-7 * 3600)], ofItemAtPath: subStale.path)
+
+            let agyRoot = home2.appendingPathComponent(".gemini/antigravity/brain")
+            let agyLiveLog = agyRoot.appendingPathComponent("conv-live/.system_generated/logs")
+            let agyExclLog = agyRoot.appendingPathComponent("conv-excluded/.system_generated/logs")
+            let agyTemp = agyRoot.appendingPathComponent("tempmediaStorage")
+            try fm.createDirectory(at: agyLiveLog, withIntermediateDirectories: true)
+            try fm.createDirectory(at: agyExclLog, withIntermediateDirectories: true)
+            try fm.createDirectory(at: agyTemp, withIntermediateDirectories: true)
+
+            let liveTrans = agyLiveLog.appendingPathComponent("transcript.jsonl")
+            let exclTrans = agyExclLog.appendingPathComponent("transcript.jsonl")
+            try lineNew.write(to: liveTrans, atomically: true, encoding: .utf8)
+            try lineNew.write(to: exclTrans, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-5)], ofItemAtPath: liveTrans.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-5)], ofItemAtPath: exclTrans.path)
+
+            let scanner = SessionScanner(home: home2)
+            let claudeSessions = scanner.scanClaude(live: [], cwdCounts: ["-tmp-myproj": 1], now: now)
+            let claudeByID = Dictionary(uniqueKeysWithValues: claudeSessions.map { (normalizePath($0.id), $0) })
+            if let newest = claudeByID[normalizePath(sessNew.path)] {
+                suite.expect(newest.isLive, "cwdCounts=1 should mark newest Claude session live")
+                suite.expectEqual(newest.children.count, 1, "only recent subagent should attach")
+                suite.expect(newest.children.first?.isLive == true, "subagent should inherit parent liveness")
+            } else {
+                suite.expect(false, "missing sess-new.jsonl")
+            }
+            if let older = claudeByID[normalizePath(sessOld.path)] {
+                suite.expect(!older.isLive, "second Claude session must not be live when cwdCounts=1")
+            } else {
+                suite.expect(false, "missing sess-old.jsonl")
+            }
+
+            let agySessions = scanner.scanStandaloneAntigravity(excludingIDs: ["conv-excluded"], now: now)
+            suite.expectEqual(agySessions.map(\.id), ["agy-standalone:conv-live"], "tempmediaStorage and excluded ID must be skipped")
+            suite.expect(agySessions.first?.isLive == true, "recent AGY transcript should be marked live")
         }
 
         // MARK: 3. Squad State Machine Lifecycle
@@ -820,6 +961,48 @@ enum TestRunner {
                          "scrollView height must be capped at <= 340pt, got \(ctrl.debugScrollView.frame.height)")
         }
 
+        suite.run("6.3 SessionListController variantOverrides sync & AppActivation.candidateBundleIDs") {
+            let ctrl = SessionListController()
+            _ = ctrl.view
+            ctrl.panelMode = .activeOnly
+
+            let targetID = "s-vtest"
+            let overrideVariant = (BuddyArt.variant(for: targetID) + 1) % 6
+            let now = Date()
+            let activeTarget = makeSession(id: targetID, kind: .antigravity, title: "ws", snippet: "hi", lastModified: now, isLive: true, orcaBusy: true)
+
+            ctrl.variantOverrides = [targetID: overrideVariant]
+            ctrl.sessions = [activeTarget]
+            ctrl.view.layoutSubtreeIfNeeded()
+
+            let mainIcons = findSubviews(of: BuddyIconView.self, in: ctrl.debugFeedStack)
+            suite.expectEqual(mainIcons.count, 1, "expected 1 main feed icon")
+            suite.expectEqual(mainIcons.first?.variant, overrideVariant, "main feed icon must use variantOverrides")
+
+            // Move target session into 休息区 and confirm chip icon keeps overrideVariant
+            let otherActive = makeSession(id: "s-other-busy", kind: .grok, title: "ws2", snippet: "working", lastModified: now, isLive: true, orcaBusy: true)
+            let restingTarget = makeSession(id: targetID, kind: .antigravity, title: "ws", snippet: "hi", lastModified: now.addingTimeInterval(-600), isLive: true, orcaBusy: false)
+            ctrl.doneSessionIDs = []
+            ctrl.sessions = [otherActive, restingTarget]
+            ctrl.view.layoutSubtreeIfNeeded()
+
+            let outerFields = findSubviews(of: NSTextField.self, in: ctrl.debugOuterStack)
+            if let restLbl = outerFields.first(where: { $0.stringValue == "休息区" }),
+               let restRow = restLbl.superview as? NSStackView,
+               let chip = restRow.arrangedSubviews.compactMap({ $0 as? NSStackView }).first {
+                let chipIcons = findSubviews(of: BuddyIconView.self, in: chip)
+                suite.expectEqual(chipIcons.first?.variant, overrideVariant, "resting chip icon must use variantOverrides")
+            } else {
+                suite.expect(false, "expected 休息区 chip for resting target session")
+            }
+
+            suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: true, kind: .antigravity), ["com.stablyai.orca"])
+            suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .antigravity).first, "com.google.antigravity")
+            suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .codex).first, "com.openai.codex")
+            suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .claude).first, "com.mitchellh.ghostty")
+            suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .opencode).first, "ai.opencode.desktop")
+        }
+
         // MARK: 7. Subprocess Timeout, Zombie & FD Leak Regression
         suite.run("7.1 ProcessDiscovery.run echo, timeout reap & FD leak check") {
             let disc = ProcessDiscovery()
@@ -863,6 +1046,47 @@ enum TestRunner {
             } else {
                 suite.expect(false, "failed to run ps to verify zero zombies")
             }
+        }
+
+        suite.run("7.2 ProcessDiscovery command classification & lsof parsing") {
+            let disc = ProcessDiscovery()
+            suite.expect(disc.isClaude("claude"), "bare claude")
+            suite.expect(disc.isClaude("/Users/u/.local/bin/claude --resume"), "local bin claude")
+            suite.expect(disc.isClaude("/opt/homebrew/bin/claude"), "homebrew claude")
+            suite.expect(!disc.isClaude("claude-helper"), "reject claude-helper")
+            suite.expect(!disc.isClaude("node server.js"), "reject node")
+
+            suite.expect(disc.isCodex("codex"), "bare codex")
+            suite.expect(disc.isCodex("/opt/homebrew/bin/codex"), "homebrew codex")
+            suite.expect(disc.isCodex("/Applications/Codex.app/Contents/Resources/codex/codex"), "bundled codex")
+            suite.expect(!disc.isCodex("python codex_util.py"), "reject unrelated codex arg")
+
+            suite.expect(disc.isOpenCode("opencode"), "bare opencode")
+            suite.expect(disc.isOpenCode("/Users/u/.opencode/bin/opencode"), "dot-opencode bin")
+            suite.expect(disc.isOpenCode("/usr/local/bin/opencode run"), "usr/local opencode")
+            suite.expect(!disc.isOpenCode("vim opencode.md"), "reject editor viewing opencode file")
+
+            let lsofSample = """
+            fcwd
+            n/Users/demo/proj
+            f3
+            n/Users/demo/.claude/projects/-Users-demo-other/a.jsonl
+            f4
+            n/Users/demo/.claude/projects/-Users-demo-proj/b.jsonl
+            f5
+            n/Users/demo/.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00.jsonl
+            f6
+            n/Users/demo/.codex/sessions/2026/12/25/rollout-2026-12-25T09-30-00.jsonl
+            """
+            suite.expectEqual(disc.workingDirectory(from: lsofSample), "/Users/demo/proj")
+            suite.expectEqual(
+                disc.bestClaudeTranscript(in: lsofSample, cwd: "/Users/demo/proj"),
+                "/Users/demo/.claude/projects/-Users-demo-proj/b.jsonl"
+            )
+            suite.expectEqual(
+                disc.bestCodexTranscript(in: lsofSample),
+                "/Users/demo/.codex/sessions/2026/12/25/rollout-2026-12-25T09-30-00.jsonl"
+            )
         }
 
         print("")
