@@ -538,6 +538,165 @@ enum TestRunner {
             suite.expect(agySessions.first?.isLive == true, "recent AGY transcript should be marked live")
         }
 
+        suite.run("2.6 Orca friendly workspace/bot names & opencode2 provider") {
+            let subWsID = "repo1::/Users/demo/MBA课程::workspace:dd708d8c-a726-4771-afe8-186eb54df790"
+            let folderWsID = "folder:7b3a4012-695f-47db-9aa5-5ed130cab2e4"
+            suite.expectEqual(
+                SessionScanner.resolveOrcaWorkspaceTitle(workspaceId: folderWsID, botName: "AI日报技术顾问", worktreeNames: [:]),
+                "AI日报技术顾问",
+                "bot name must take precedence over folder UUID"
+            )
+            suite.expectEqual(
+                SessionScanner.resolveOrcaWorkspaceTitle(workspaceId: subWsID, botName: nil, worktreeNames: [subWsID: "商业模式设计与创新"]),
+                "商业模式设计与创新",
+                "worktreeHistory mapping should resolve friendly sub-workspace name"
+            )
+            suite.expectEqual(
+                SessionScanner.resolveOrcaWorkspaceTitle(workspaceId: subWsID, botName: nil, worktreeNames: [:]),
+                "MBA课程",
+                "unmapped sub-workspace should fall back to parent folder name, never workspace UUID"
+            )
+            suite.expectEqual(
+                SessionScanner.resolveOrcaWorkspaceTitle(workspaceId: folderWsID, botName: nil, worktreeNames: [:]),
+                "Orca Folder",
+                "unmapped folder should not leak raw UUID"
+            )
+
+            let metaHome = tempRoot.appendingPathComponent("orca-meta-\(UUID().uuidString)")
+            let botsDir = metaHome.appendingPathComponent(".orca/bots")
+            let botFolder = botsDir.appendingPathComponent("bot")
+            try fm.createDirectory(at: botFolder, withIntermediateDirectories: true)
+            let botJSON = #"{"id":"bot-1","name":"AI日报技术顾问","agent":"antigravity"}"#
+            try botJSON.write(to: botFolder.appendingPathComponent("bot.json"), atomically: true, encoding: .utf8)
+
+            let wtHistoryURL = metaHome.appendingPathComponent("orca-usage-worktree-history.json")
+            let wtJSON = #"{"schemaVersion":1,"worktrees":[["\#(subWsID)","商业模式设计与创新"]]}"#
+            try wtJSON.write(to: wtHistoryURL, atomically: true, encoding: .utf8)
+
+            let orcaDB = metaHome.appendingPathComponent("orca.db").path
+            let botItemsDB = metaHome.appendingPathComponent("bot-items.sqlite").path
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+            let selfPid = Int32(getpid())
+
+            try execSQL(orcaDB, """
+            CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT, adopted_native_id TEXT);
+            CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, derived_turn_item_id TEXT, last_activity_at INTEGER);
+            CREATE TABLE journal_items (session_id TEXT, sequence INTEGER, kind TEXT, message_role TEXT, lifecycle_state TEXT, turn_completed_at INTEGER, payload_json TEXT);
+
+            INSERT INTO agent_session_records VALUES ('chat-home', '{"provider":"antigravity","conversationName":"Home","location":{"workspaceId":"\(folderWsID)"},"lease":{"claimStatus":"live","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'n-home');
+            INSERT INTO journal_chat_state VALUES ('chat-home', 't-home', \(nowMs));
+
+            INSERT INTO agent_session_records VALUES ('chat-sibling', '{"provider":"antigravity","conversationName":"Scheduled run","location":{"workspaceId":"\(folderWsID)"},"lease":{"claimStatus":"released","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs - 5000)}', 'n-sib');
+            INSERT INTO journal_chat_state VALUES ('chat-sibling', '', \(nowMs - 5000));
+            INSERT INTO journal_items VALUES ('chat-sibling', 1, 'message', 'assistant', 'done', \(nowMs - 5000), '{"body":{"text":"Run done"}}');
+
+            INSERT INTO agent_session_records VALUES ('chat-subws', '{"provider":"opencode2","conversationName":"OC2 Task","location":{"workspaceId":"\(subWsID)"},"lease":{"claimStatus":"live","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs - 1000)}', 'n-oc2');
+            INSERT INTO journal_chat_state VALUES ('chat-subws', 't-oc2', \(nowMs - 1000));
+            """)
+
+            try execSQL(botItemsDB, """
+            CREATE TABLE items (uid TEXT PRIMARY KEY, owner_bot_id TEXT, chat_id TEXT, status TEXT, title TEXT, last_activity_at INTEGER, snoozed_until INTEGER);
+            INSERT INTO items VALUES ('i-1', 'bot-1', 'chat-home', 'working', 'Daily draft', \(nowMs), NULL);
+            """)
+
+            let scanner = SessionScanner(
+                home: metaHome,
+                orcaDBPath: orcaDB,
+                botItemsDBPath: botItemsDB,
+                worktreeHistoryPath: wtHistoryURL.path,
+                botsDir: botsDir,
+                botLookAroundPath: metaHome.appendingPathComponent("missing-look-around.json").path
+            )
+            let sessions = scanner.scanOrca(now: now)
+            let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+
+            if let homeSess = byID["orca:chat-home"] {
+                suite.expectEqual(homeSess.title, "AI日报技术顾问", "Home chat should display Bot name")
+                suite.expectEqual(homeSess.orcaBotName, "AI日报技术顾问")
+                suite.expectEqual(homeSess.orcaSessionID, "chat-home")
+            } else {
+                suite.expect(false, "missing orca:chat-home")
+            }
+            if let sibSess = byID["orca:chat-sibling"] {
+                suite.expectEqual(sibSess.title, "AI日报技术顾问", "sibling chat in same Bot folder must inherit Bot name")
+                suite.expectEqual(sibSess.orcaBotName, "AI日报技术顾问")
+            } else {
+                suite.expect(false, "missing orca:chat-sibling")
+            }
+            if let subSess = byID["orca:chat-subws"] {
+                suite.expectEqual(subSess.kind, .opencode, "opencode2 provider must map to .opencode")
+                suite.expectEqual(subSess.title, "商业模式设计与创新", "sub-workspace should resolve friendly display name")
+                suite.expectEqual(subSess.orcaWorkspaceID, subWsID, "full orcaWorkspaceID must be preserved for CLI jump")
+            } else {
+                suite.expect(false, "missing orca:chat-subws")
+            }
+        }
+
+        suite.run("2.7 bot-items.sqlite needs_you attention detection & snooze filtering") {
+            let botHome = tempRoot.appendingPathComponent("bot-ny-\(UUID().uuidString)")
+            try fm.createDirectory(at: botHome, withIntermediateDirectories: true)
+            let orcaDB = botHome.appendingPathComponent("orca.db").path
+            let botItemsDB = botHome.appendingPathComponent("bot-items.sqlite").path
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+            let selfPid = Int32(getpid())
+
+            try execSQL(orcaDB, """
+            CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT, adopted_native_id TEXT);
+            CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, derived_turn_item_id TEXT, last_activity_at INTEGER);
+            CREATE TABLE journal_items (session_id TEXT, sequence INTEGER, kind TEXT, message_role TEXT, lifecycle_state TEXT, turn_completed_at INTEGER, payload_json TEXT);
+
+            INSERT INTO agent_session_records VALUES ('chat-a', '{"provider":"antigravity","conversationName":"A","location":{"workspaceId":"folder:f1"},"lease":{"claimStatus":"released","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'na');
+            INSERT INTO journal_chat_state VALUES ('chat-a', '', \(nowMs));
+
+            INSERT INTO agent_session_records VALUES ('chat-b', '{"provider":"antigravity","conversationName":"B","location":{"workspaceId":"folder:f1"},"lease":{"claimStatus":"released","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'nb');
+            INSERT INTO journal_chat_state VALUES ('chat-b', '', \(nowMs));
+            INSERT INTO journal_items VALUES ('chat-b', 1, 'message', 'assistant', 'done', \(nowMs - 10_000), '{"body":{"text":"Snoozed reply"}}');
+
+            INSERT INTO agent_session_records VALUES ('chat-c', '{"provider":"antigravity","conversationName":"C","location":{"workspaceId":"folder:f1"},"lease":{"claimStatus":"released","ownerProcess":{"pid":\(selfPid)}},"updatedAt":\(nowMs)}', 'nc');
+            INSERT INTO journal_chat_state VALUES ('chat-c', '', \(nowMs));
+            INSERT INTO journal_items VALUES ('chat-c', 1, 'message', 'assistant', 'done', \(nowMs - 20_000), '{"body":{"text":"Working reply"}}');
+            """)
+
+            let futureMs = nowMs + 3_600_000
+            try execSQL(botItemsDB, """
+            CREATE TABLE items (uid TEXT PRIMARY KEY, owner_bot_id TEXT, chat_id TEXT, status TEXT, title TEXT, last_activity_at INTEGER, snoozed_until INTEGER);
+            INSERT INTO items VALUES ('ny-a', 'bot-1', 'chat-a', 'needs_you', 'Approve deploy?', \(nowMs), NULL);
+            INSERT INTO items VALUES ('ny-b', 'bot-1', 'chat-b', 'needs_you', 'Later review', \(nowMs), \(futureMs));
+            INSERT INTO items VALUES ('wk-c', 'bot-1', 'chat-c', 'working', 'Still working', \(nowMs), NULL);
+            INSERT INTO items VALUES ('dn-c', 'bot-1', 'chat-c', 'done', 'Done item', \(nowMs - 5000), NULL);
+            """)
+
+            let scanner = SessionScanner(
+                home: botHome,
+                orcaDBPath: orcaDB,
+                botItemsDBPath: botItemsDB,
+                worktreeHistoryPath: botHome.appendingPathComponent("missing-wt.json").path,
+                botsDir: botHome.appendingPathComponent("missing-bots"),
+                botLookAroundPath: botHome.appendingPathComponent("missing-la.json").path
+            )
+            let sessions = scanner.scanOrca(now: now)
+            let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+
+            if let a = byID["orca:chat-a"] {
+                suite.expect(a.needsAttention, "unsnoozed bot needs_you item must set needsAttention=true even when released")
+                suite.expectEqual(a.snippet, "Approve deploy?", "empty reply should fall back to needs_you title")
+            } else {
+                suite.expect(false, "missing orca:chat-a (needs_you with 0 turns must not be skipped)")
+            }
+            if let b = byID["orca:chat-b"] {
+                suite.expect(!b.needsAttention, "snoozed needs_you item must not trigger attention")
+            } else {
+                suite.expect(false, "missing orca:chat-b")
+            }
+            if let c = byID["orca:chat-c"] {
+                suite.expect(!c.needsAttention, "working/done items must not trigger attention")
+            } else {
+                suite.expect(false, "missing orca:chat-c")
+            }
+        }
+
         // MARK: 3. Squad State Machine Lifecycle
         suite.run("3.1 Priority order, working->done toast, feed dedup & duplicate ID safety") {
             let sm = SquadStateMachine()
@@ -1001,6 +1160,89 @@ enum TestRunner {
             suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .codex).first, "com.openai.codex")
             suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .claude).first, "com.mitchellh.ghostty")
             suite.expectEqual(AppActivation.candidateBundleIDs(isOrca: false, kind: .opencode).first, "ai.opencode.desktop")
+        }
+
+        suite.run("6.4 AppActivation.orcaJumpArguments & ToastEvent/ChatFeedEntry jumpTarget propagation") {
+            let botTarget = SessionJumpTarget(
+                isOrca: true,
+                kind: .antigravity,
+                orcaSessionID: "chat-123",
+                orcaWorkspaceID: "folder:abc",
+                orcaBotName: "AI日报技术顾问"
+            )
+            suite.expectEqual(
+                AppActivation.orcaJumpArguments(for: botTarget),
+                ["bot", "chats", "open", "chat-123", "--bot", "AI日报技术顾问", "--focus"],
+                "Bot session must use orca bot chats open --focus"
+            )
+
+            let wtID = "repo1::/tmp/demo"
+            let wtTarget = SessionJumpTarget(
+                isOrca: true,
+                kind: .codex,
+                orcaSessionID: "chat-456",
+                orcaWorkspaceID: wtID,
+                orcaBotName: ""
+            )
+            suite.expectEqual(
+                AppActivation.orcaJumpArguments(for: wtTarget),
+                ["worktree", "activate", "--worktree", "id:\(wtID)"],
+                "Git worktree session must use orca worktree activate"
+            )
+
+            let subWsID = "repo1::/tmp/parent::workspace:sub-1"
+            let subTarget = SessionJumpTarget(
+                isOrca: true,
+                kind: .antigravity,
+                orcaSessionID: "chat-789",
+                orcaWorkspaceID: subWsID,
+                orcaBotName: ""
+            )
+            suite.expectEqual(
+                AppActivation.orcaJumpArguments(for: subTarget),
+                ["worktree", "activate", "--worktree", "id:\(subWsID)"],
+                "Sub-workspace session must pass full workspaceId to orca worktree activate"
+            )
+
+            let folderOnly = SessionJumpTarget(
+                isOrca: true,
+                kind: .antigravity,
+                orcaSessionID: "chat-f",
+                orcaWorkspaceID: "folder:xyz",
+                orcaBotName: ""
+            )
+            suite.expect(AppActivation.orcaJumpArguments(for: folderOnly) == nil, "non-bot folder workspace must return nil CLI args")
+
+            let nonOrca = SessionJumpTarget(
+                isOrca: false,
+                kind: .codex,
+                orcaSessionID: "x",
+                orcaWorkspaceID: wtID,
+                orcaBotName: ""
+            )
+            suite.expect(AppActivation.orcaJumpArguments(for: nonOrca) == nil, "non-Orca session must return nil CLI args")
+
+            // Verify ToastEvent and ChatFeedEntry preserve jumpTarget through SquadStateMachine
+            let sm = SquadStateMachine()
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+            var attnBot = makeSession(id: "orca:chat-123", kind: .antigravity, title: "AI日报技术顾问", snippet: "Approve?", lastModified: t0, isLive: true, orcaBusy: false, needsAttention: true, isOrca: true)
+            attnBot.orcaSessionID = "chat-123"
+            attnBot.orcaWorkspaceID = "folder:abc"
+            attnBot.orcaBotName = "AI日报技术顾问"
+
+            var busyWt = makeSession(id: "orca:chat-456", kind: .codex, title: "demo", snippet: "Working", lastModified: t0, isLive: true, orcaBusy: true, needsAttention: false, isOrca: true)
+            busyWt.orcaSessionID = "chat-456"
+            busyWt.orcaWorkspaceID = wtID
+
+            let out1 = sm.update(sessions: [attnBot, busyWt], now: t0)
+            suite.expectEqual(out1.toasts.first?.jumpTarget, attnBot.jumpTarget, "attention toast must preserve bot jumpTarget")
+
+            var doneWt = busyWt
+            doneWt.orcaBusy = false
+            let out2 = sm.update(sessions: [attnBot, doneWt], now: t0.addingTimeInterval(5))
+            suite.expectEqual(out2.toasts.first?.jumpTarget, doneWt.jumpTarget, "completion toast must preserve worktree jumpTarget")
+            suite.expectEqual(sm.chatFeed.last?.jumpTarget, doneWt.jumpTarget, "ChatFeedEntry must preserve worktree jumpTarget")
         }
 
         // MARK: 7. Subprocess Timeout, Zombie & FD Leak Regression

@@ -2,7 +2,7 @@
 
 ## 安全改动约束（safe-change）
 - 档位：S（单机桌面挂件，复用核心路径回归安全网）
-- 测试命令：`./test.sh`（改前改后都要跑，必须全部通过；约 16 秒，含 Release 编译、20 项离线/WindowServer/FD 回归测试与 `--scan` 冒烟）
+- 测试命令：`./test.sh`（改前改后都要跑，必须全部通过；约 12 秒，含 Release 编译、23 项离线/WindowServer/FD 回归测试与 `--scan` 冒烟）
 - 构建与本机特有参数：
   - 本机仅安装 CommandLineTools（无完整 Xcode / `xcodebuild`），编译必须使用 `swiftc -O main.swift -lsqlite3 -o OrcaAgentNotch`
   - 测试编译使用 `swiftc -D TESTING main.swift tests/OrcaAgentNotchTests.swift -lsqlite3`（不可加 `-parse-as-library`）
@@ -26,3 +26,4 @@
   - 修 Bug 先写复现测试（确认失败），再修至通过
   - 不为迁就代码而改删测试；仅在需求明确变化时调整并说明原因
   - 小步改动，挂了立刻回退到上一个全绿状态；交付时附实测命令与结果证据（涉及 UI 附实机窗口/像素或截图验证）
+  - 改动验证通过（`./test.sh` 全绿）并完成部署后，自动 `git commit` 并带代理推送到 GitHub（保持 `LittleTiyy` 作者身份），无需再二次询问

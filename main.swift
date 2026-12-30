@@ -13,6 +13,14 @@ enum AgentKind: String, CaseIterable {
     case opencode = "OpenCode"
 }
 
+struct SessionJumpTarget: Equatable {
+    let isOrca: Bool
+    let kind: AgentKind
+    let orcaSessionID: String
+    let orcaWorkspaceID: String
+    let orcaBotName: String
+}
+
 struct AgentSession {
     let id: String
     let kind: AgentKind
@@ -30,9 +38,21 @@ struct AgentSession {
     var orcaBusy: Bool? = nil
     var needsAttention: Bool = false
     var isOrca: Bool = false
+    var orcaSessionID: String = ""
+    var orcaWorkspaceID: String = ""
+    var orcaBotName: String = ""
     // last user/assistant entry — housekeeping writes (away_summary etc.)
     // bump the file mtime but must not count as activity
     var lastActivity: Date?
+    var jumpTarget: SessionJumpTarget {
+        SessionJumpTarget(
+            isOrca: isOrca,
+            kind: kind,
+            orcaSessionID: orcaSessionID,
+            orcaWorkspaceID: orcaWorkspaceID,
+            orcaBotName: orcaBotName
+        )
+    }
     // hybrid: Orca gives exact turn state; terminal falls back to alive + recent write
     var isBusy: Bool {
         if let exact = orcaBusy { return isLive && exact }
@@ -293,15 +313,27 @@ final class SessionScanner {
     private let home: URL
     private let orcaDBPathOverride: String?
     private let openCodeDBPathOverride: String?
+    private let botItemsDBPathOverride: String?
+    private let worktreeHistoryPathOverride: String?
+    private let botsDirOverride: URL?
+    private let botLookAroundPathOverride: String?
 
     init(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         orcaDBPath: String? = nil,
-        openCodeDBPath: String? = nil
+        openCodeDBPath: String? = nil,
+        botItemsDBPath: String? = nil,
+        worktreeHistoryPath: String? = nil,
+        botsDir: URL? = nil,
+        botLookAroundPath: String? = nil
     ) {
         self.home = home
         self.orcaDBPathOverride = orcaDBPath
         self.openCodeDBPathOverride = openCodeDBPath
+        self.botItemsDBPathOverride = botItemsDBPath
+        self.worktreeHistoryPathOverride = worktreeHistoryPath
+        self.botsDirOverride = botsDir
+        self.botLookAroundPathOverride = botLookAroundPath
     }
 
     /// `live` = transcript paths held open by a running agent process;
@@ -496,8 +528,144 @@ final class SessionScanner {
         return out
     }
 
+    /// Resolves a human-friendly workspace/bot display title from an Orca workspaceId.
+    static func resolveOrcaWorkspaceTitle(
+        workspaceId: String,
+        botName: String?,
+        worktreeNames: [String: String]
+    ) -> String {
+        if let b = botName?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            return b
+        }
+        if let mapped = worktreeNames[workspaceId]?.trimmingCharacters(in: .whitespacesAndNewlines), !mapped.isEmpty {
+            return mapped
+        }
+        let segments = workspaceId.components(separatedBy: "::")
+        if let pathSeg = segments.last(where: { $0.hasPrefix("/") || $0.hasPrefix("~") }) {
+            let base = (pathSeg as NSString).lastPathComponent
+            if !base.isEmpty { return base }
+            return pathSeg
+        }
+        if workspaceId.hasPrefix("folder:") { return "Orca Folder" }
+        if workspaceId.hasPrefix("workspace:") { return "Orca Workspace" }
+        let fallback = (workspaceId as NSString).lastPathComponent
+        return fallback.isEmpty ? "Orca" : fallback
+    }
+
+    private func loadWorktreeDisplayNames() -> [String: String] {
+        let path = worktreeHistoryPathOverride ?? home
+            .appendingPathComponent("Library/Application Support/orca/orca-usage-worktree-history.json")
+            .path
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pairs = obj["worktrees"] as? [[Any]] else { return [:] }
+        var map: [String: String] = [:]
+        for pair in pairs where pair.count >= 2 {
+            if let id = pair[0] as? String,
+               let name = pair[1] as? String {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty && !trimmed.isEmpty {
+                    map[id] = trimmed
+                }
+            }
+        }
+        return map
+    }
+
+    private func loadBotNamesByID() -> [String: String] {
+        let root = botsDirOverride ?? home.appendingPathComponent(".orca/bots")
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var map: [String: String] = [:]
+        for dir in dirs {
+            let botJSON = dir.appendingPathComponent("bot.json")
+            guard let data = try? Data(contentsOf: botJSON),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let id = obj["id"] as? String,
+                  let name = obj["name"] as? String else { continue }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !id.isEmpty && !trimmed.isEmpty {
+                map[id] = trimmed
+            }
+        }
+        return map
+    }
+
+    private func loadBotLookAroundSessions() -> [String: String] {
+        let path = botLookAroundPathOverride ?? home
+            .appendingPathComponent("Library/Application Support/orca/bot-look-around.json")
+            .path
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let bots = obj["bots"] as? [String: Any] else { return [:] }
+        var map: [String: String] = [:]
+        for (botID, value) in bots {
+            guard let botObj = value as? [String: Any],
+                  let tidy = botObj["tidyUp"] as? [String: Any],
+                  let runs = tidy["runs"] as? [[String: Any]] else { continue }
+            for run in runs {
+                if let sid = run["sessionId"] as? String, !sid.isEmpty {
+                    map[sid] = botID
+                }
+            }
+        }
+        return map
+    }
+
+    private func loadBotItemsState(now: Date) -> (chatToBotID: [String: String], needsYouByChat: [String: (title: String, updatedAtMs: Int64)]) {
+        let dbPath = botItemsDBPathOverride ?? home
+            .appendingPathComponent("Library/Application Support/orca/bot-items.sqlite")
+            .path
+        guard fm.fileExists(atPath: dbPath) else { return ([:], [:]) }
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbPath, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return ([:], [:])
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 200)
+
+        var chatToBotID: [String: String] = [:]
+        var mapStmt: OpaquePointer?
+        let mapSQL = "SELECT DISTINCT chat_id, owner_bot_id FROM items WHERE chat_id != '' AND owner_bot_id != '';"
+        if sqlite3_prepare_v2(db, mapSQL, -1, &mapStmt, nil) == SQLITE_OK, let mapStmt {
+            defer { sqlite3_finalize(mapStmt) }
+            while sqlite3_step(mapStmt) == SQLITE_ROW {
+                guard let cPtr = sqlite3_column_text(mapStmt, 0),
+                      let bPtr = sqlite3_column_text(mapStmt, 1) else { continue }
+                let cid = String(cString: cPtr)
+                let bid = String(cString: bPtr)
+                if !cid.isEmpty && !bid.isEmpty {
+                    chatToBotID[cid] = bid
+                }
+            }
+        }
+
+        var needsYouByChat: [String: (title: String, updatedAtMs: Int64)] = [:]
+        var nyStmt: OpaquePointer?
+        let nySQL = "SELECT chat_id, COALESCE(title, ''), COALESCE(last_activity_at, 0) FROM items WHERE status = 'needs_you' AND (snoozed_until IS NULL OR snoozed_until <= ?) ORDER BY last_activity_at DESC;"
+        if sqlite3_prepare_v2(db, nySQL, -1, &nyStmt, nil) == SQLITE_OK, let nyStmt {
+            defer { sqlite3_finalize(nyStmt) }
+            sqlite3_bind_int64(nyStmt, 1, Int64(now.timeIntervalSince1970 * 1000))
+            while sqlite3_step(nyStmt) == SQLITE_ROW {
+                guard let cPtr = sqlite3_column_text(nyStmt, 0) else { continue }
+                let cid = String(cString: cPtr)
+                guard !cid.isEmpty, needsYouByChat[cid] == nil else { continue }
+                let title = sqlite3_column_text(nyStmt, 1).map { String(cString: $0) } ?? ""
+                let updatedAtMs = sqlite3_column_int64(nyStmt, 2)
+                needsYouByChat[cid] = (title: title, updatedAtMs: updatedAtMs)
+            }
+        }
+
+        return (chatToBotID, needsYouByChat)
+    }
+
     /// Reads Orca's local SQLite session store in read-only mode to discover
-    /// AGY (Antigravity), Grok, Codex, and Claude sessions running inside Orca.
+    /// AGY (Antigravity), Grok, Codex, Claude, and OpenCode sessions running inside Orca.
     func scanOrca(now: Date = Date()) -> [AgentSession] {
         let dbPath = orcaDBPathOverride ?? home
             .appendingPathComponent("Library/Application Support/orca/agent-session-domain.db")
@@ -511,6 +679,12 @@ final class SessionScanner {
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 200)
+
+        let worktreeNames = loadWorktreeDisplayNames()
+        let botNamesByID = loadBotNamesByID()
+        let lookAroundMap = loadBotLookAroundSessions()
+        let botItemsState = loadBotItemsState(now: now)
+        let chatToBotID = lookAroundMap.merging(botItemsState.chatToBotID) { _, newer in newer }
 
         let sql = """
         SELECT
@@ -568,63 +742,112 @@ final class SessionScanner {
             return String(cString: ptr)
         }
 
-        var out: [AgentSession] = []
+        struct OrcaRow {
+            let sid: String
+            let provider: String
+            let convName: String
+            let workspaceId: String
+            let claimStatus: String
+            let pid: Int32
+            let nativeId: String
+            let resumeCursor: String
+            let tsMs: Int64
+            let isBusy: Bool
+            let needsDecision: Bool
+            let rawReply: String
+        }
+
+        var rows: [OrcaRow] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let sid = colStr(0)
-            let provider = colStr(1).lowercased()
-            let convName = colStr(2).trimmingCharacters(in: .whitespacesAndNewlines)
-            let workspaceId = colStr(3)
-            let claimStatus = colStr(4)
-            let pid = Int32(sqlite3_column_int(stmt, 5))
-            let nativeId = colStr(6)
-            let resumeCursor = colStr(7)
-            let tsMs = sqlite3_column_int64(stmt, 8)
-            let isBusy = sqlite3_column_int(stmt, 9) == 1
-            let needsDecision = sqlite3_column_int(stmt, 10) == 1
-            let rawReply = colStr(11)
-            let cleanReply = cleanMarkdownPreview(rawReply)
-            // Skip sessions that have never completed a turn and aren't currently busy
-            if tsMs == 0 && !isBusy { continue }
+            rows.append(OrcaRow(
+                sid: colStr(0),
+                provider: colStr(1).lowercased(),
+                convName: colStr(2).trimmingCharacters(in: .whitespacesAndNewlines),
+                workspaceId: colStr(3),
+                claimStatus: colStr(4),
+                pid: Int32(sqlite3_column_int(stmt, 5)),
+                nativeId: colStr(6),
+                resumeCursor: colStr(7),
+                tsMs: sqlite3_column_int64(stmt, 8),
+                isBusy: sqlite3_column_int(stmt, 9) == 1,
+                needsDecision: sqlite3_column_int(stmt, 10) == 1,
+                rawReply: colStr(11)
+            ))
+        }
+
+        var folderToBotID: [String: String] = [:]
+        for row in rows where row.workspaceId.hasPrefix("folder:") {
+            if let bid = chatToBotID[row.sid], folderToBotID[row.workspaceId] == nil {
+                folderToBotID[row.workspaceId] = bid
+            }
+        }
+
+        var out: [AgentSession] = []
+        for row in rows {
+            let cleanReply = cleanMarkdownPreview(row.rawReply)
+            let needsYou = botItemsState.needsYouByChat[row.sid]
+            let hasBotNeedsYou = (needsYou != nil)
+            // Skip sessions that have never completed a turn, aren't busy, and have no pending bot needs_you item
+            if row.tsMs == 0 && !row.isBusy && !hasBotNeedsYou { continue }
 
             let kind: AgentKind
-            switch provider {
+            switch row.provider {
             case "antigravity", "agy": kind = .antigravity
             case "grok": kind = .grok
             case "codex": kind = .codex
             case "claude", "claude-code": kind = .claude
-            case "opencode": kind = .opencode
+            case "opencode", "opencode2": kind = .opencode
             default: continue
             }
 
-            let workspacePath = workspaceId.components(separatedBy: "::").last ?? workspaceId
-            let workspaceName = (workspacePath as NSString).lastPathComponent
-            let title = workspaceName.isEmpty ? "Orca" : workspaceName
+            let botID = chatToBotID[row.sid] ?? (row.workspaceId.hasPrefix("folder:") ? folderToBotID[row.workspaceId] : nil)
+            let botName = botID.flatMap { botNamesByID[$0] }
+            let title = Self.resolveOrcaWorkspaceTitle(workspaceId: row.workspaceId, botName: botName, worktreeNames: worktreeNames)
 
             var model = ""
-            if let data = resumeCursor.data(using: .utf8),
+            if let data = row.resumeCursor.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let m = obj["model"] as? String {
                 model = m
             }
 
-            let pidAlive = pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
-            let isLive = (claimStatus == "live") && (pid == 0 || pidAlive)
-            let modified = tsMs > 0 ? Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0) : Date.distantPast
+            let pidAlive = row.pid > 0 && (kill(row.pid, 0) == 0 || errno == EPERM)
+            let isLive = (row.claimStatus == "live") && (row.pid == 0 || pidAlive)
+            let baseModified = row.tsMs > 0 ? Date(timeIntervalSince1970: TimeInterval(row.tsMs) / 1000.0) : Date.distantPast
+            let modified: Date
+            if let ny = needsYou, ny.updatedAtMs > 0 {
+                let nyDate = Date(timeIntervalSince1970: TimeInterval(ny.updatedAtMs) / 1000.0)
+                modified = max(baseModified, nyDate)
+            } else {
+                modified = baseModified
+            }
+
+            let snippet: String
+            if !cleanReply.isEmpty {
+                snippet = cleanReply
+            } else if let ny = needsYou, !ny.title.isEmpty {
+                snippet = ny.title
+            } else {
+                snippet = row.convName.isEmpty ? "Orca \(kind.rawValue) session" : row.convName
+            }
 
             var sess = AgentSession(
-                id: "orca:\(sid)",
+                id: "orca:\(row.sid)",
                 kind: kind,
                 title: title,
-                snippet: cleanReply.isEmpty ? (convName.isEmpty ? "Orca \(kind.rawValue) session" : convName) : cleanReply,
+                snippet: snippet,
                 model: model.isEmpty ? "Orca" : model,
                 lastModified: modified
             )
-            sess.prompt = convName
-            sess.threadID = nativeId
+            sess.prompt = row.convName
+            sess.threadID = row.nativeId
             sess.isLive = isLive
-            sess.orcaBusy = isBusy
-            sess.needsAttention = isLive && needsDecision
+            sess.orcaBusy = row.isBusy
+            sess.needsAttention = (isLive && row.needsDecision) || hasBotNeedsYou
             sess.isOrca = true
+            sess.orcaSessionID = row.sid
+            sess.orcaWorkspaceID = row.workspaceId
+            sess.orcaBotName = botName ?? ""
             sess.lastActivity = modified
             out.append(sess)
         }
@@ -1395,6 +1618,18 @@ struct ChatFeedEntry: Equatable {
     let replyText: String
     let timestamp: Date
     let isOrca: Bool
+    var orcaSessionID: String = ""
+    var orcaWorkspaceID: String = ""
+    var orcaBotName: String = ""
+    var jumpTarget: SessionJumpTarget {
+        SessionJumpTarget(
+            isOrca: isOrca,
+            kind: kind,
+            orcaSessionID: orcaSessionID,
+            orcaWorkspaceID: orcaWorkspaceID,
+            orcaBotName: orcaBotName
+        )
+    }
 }
 
 // MARK: - Session list popover
@@ -1715,11 +1950,14 @@ final class SessionListController: NSViewController {
         )
         s.prompt = entry.sessionTitle
         s.isOrca = entry.isOrca
+        s.orcaSessionID = entry.orcaSessionID
+        s.orcaWorkspaceID = entry.orcaWorkspaceID
+        s.orcaBotName = entry.orcaBotName
         return chatMessageRow(for: s)
     }
 
     private func activateOwnerApp(for s: AgentSession) {
-        AppActivation.activateOwnerApp(isOrca: s.isOrca, kind: s.kind)
+        AppActivation.jumpToSession(s.jumpTarget)
     }
 
     private func restingBuddyChip(for s: AgentSession) -> NSView {
@@ -1913,6 +2151,8 @@ final class SessionListController: NSViewController {
 // MARK: - App activation, state machine & shared geometry
 
 enum AppActivation {
+    private static let jumpQueue = DispatchQueue(label: "agent-notch.jump", qos: .userInitiated)
+
     static func candidateBundleIDs(isOrca: Bool, kind: AgentKind) -> [String] {
         if isOrca {
             return ["com.stablyai.orca"]
@@ -1928,6 +2168,38 @@ enum AppActivation {
             return ["com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
         case .opencode:
             return ["ai.opencode.desktop", "dev.opencode.app", "com.mitchellh.ghostty", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.stablyai.orca"]
+        }
+    }
+
+    static func orcaJumpArguments(for target: SessionJumpTarget) -> [String]? {
+        guard target.isOrca else { return nil }
+        if !target.orcaBotName.isEmpty && !target.orcaSessionID.isEmpty {
+            return ["bot", "chats", "open", target.orcaSessionID, "--bot", target.orcaBotName, "--focus"]
+        }
+        if !target.orcaWorkspaceID.isEmpty && !target.orcaWorkspaceID.hasPrefix("folder:") {
+            return ["worktree", "activate", "--worktree", "id:\(target.orcaWorkspaceID)"]
+        }
+        return nil
+    }
+
+    static func findOrcaCLI() -> String? {
+        let candidates = [
+            "/Applications/Orca.app/Contents/Resources/bin/orca",
+            "/opt/homebrew/bin/orca",
+            "/usr/local/bin/orca",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func jumpToSession(_ target: SessionJumpTarget) {
+        activateOwnerApp(isOrca: target.isOrca, kind: target.kind)
+        guard let args = orcaJumpArguments(for: target),
+              let cli = findOrcaCLI() else { return }
+        jumpQueue.async {
+            _ = ProcessDiscovery().run(cli, args, timeout: 4.0)
+            DispatchQueue.main.async {
+                activateOwnerApp(isOrca: true, kind: target.kind)
+            }
         }
     }
 
@@ -1961,6 +2233,7 @@ final class SquadStateMachine {
         let isAttention: Bool
         let isOrca: Bool
         let kind: AgentKind
+        let jumpTarget: SessionJumpTarget
     }
 
     struct UpdateOutput {
@@ -2036,7 +2309,8 @@ final class SquadStateMachine {
                     variant: v,
                     isAttention: true,
                     isOrca: s.isOrca,
-                    kind: s.kind
+                    kind: s.kind,
+                    jumpTarget: s.jumpTarget
                 ))
             }
         }
@@ -2066,7 +2340,10 @@ final class SquadStateMachine {
                     sessionTitle: s.prompt,
                     replyText: s.snippet,
                     timestamp: s.effectiveLastModified,
-                    isOrca: s.isOrca
+                    isOrca: s.isOrca,
+                    orcaSessionID: s.orcaSessionID,
+                    orcaWorkspaceID: s.orcaWorkspaceID,
+                    orcaBotName: s.orcaBotName
                 ))
             }
             chatFeedChanged = !recentFinished.isEmpty
@@ -2093,7 +2370,10 @@ final class SquadStateMachine {
                         sessionTitle: s.prompt,
                         replyText: reply,
                         timestamp: now,
-                        isOrca: s.isOrca
+                        isOrca: s.isOrca,
+                        orcaSessionID: s.orcaSessionID,
+                        orcaWorkspaceID: s.orcaWorkspaceID,
+                        orcaBotName: s.orcaBotName
                     ))
                     if chatFeed.count > 30 {
                         chatFeed.removeFirst(chatFeed.count - 30)
@@ -2107,7 +2387,8 @@ final class SquadStateMachine {
                     variant: v,
                     isAttention: false,
                     isOrca: s.isOrca,
-                    kind: s.kind
+                    kind: s.kind,
+                    jumpTarget: s.jumpTarget
                 ))
             }
         }
@@ -2515,7 +2796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let toastView = ToastBubbleView()
     private var toastDismissWork: DispatchWorkItem?
     private var toastHideAt: TimeInterval? = nil
-    private var lastToastTarget: (isOrca: Bool, kind: AgentKind)? = nil
+    private var lastToastTarget: SessionJumpTarget? = nil
     private let notchView = NotchView()
     private let indicatorView = IndicatorView()
     private let scanner = SessionScanner()
@@ -2543,6 +2824,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var orcaDebounceWork: DispatchWorkItem?
     private var openCodeWatcher: DispatchSourceFileSystemObject?
     private var openCodeDebounceWork: DispatchWorkItem?
+    private var botItemsWatcher: DispatchSourceFileSystemObject?
+    private var botItemsDebounceWork: DispatchWorkItem?
     private var cachedLive: Set<String> = []
     private var cachedCwdCounts: [String: Int] = [:]
     private var cachedOpenCodeAlive = false
@@ -2894,6 +3177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             self?.startOrcaWatcher()
             self?.startOpenCodeWatcher()
+            self?.startBotItemsWatcher()
             self?.rescan(includeProcesses: true)
         }
 
@@ -2916,6 +3200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setTickInterval(0.20)
         startOrcaWatcher()
         startOpenCodeWatcher()
+        startBotItemsWatcher()
         rescan(includeProcesses: true)
         // Low-frequency 8s fallback poll for CLI/desktop agents; Orca itself is event-driven via kqueue!
         Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
@@ -3014,6 +3299,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openCodeWatcher = nil
     }
 
+    /// Watches Orca's bot-items SQLite WAL file via macOS kqueue for immediate needs_you alerts.
+    private func startBotItemsWatcher() {
+        stopBotItemsWatcher()
+        let base = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/orca")
+        let walPath = base.appendingPathComponent("bot-items.sqlite-wal").path
+        let dbPath = base.appendingPathComponent("bot-items.sqlite").path
+        let targetPath = FileManager.default.fileExists(atPath: walPath) ? walPath : dbPath
+        let fd = open(targetPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete],
+            queue: scanQueue
+        )
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let flags = src.data
+            if flags.contains(.rename) || flags.contains(.delete) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.startBotItemsWatcher()
+                }
+            }
+            self.botItemsDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.rescan(includeProcesses: false)
+            }
+            self.botItemsDebounceWork = work
+            self.scanQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+        src.setCancelHandler { [fd] in close(fd) }
+        src.resume()
+        botItemsWatcher = src
+    }
+
+    private func stopBotItemsWatcher() {
+        botItemsWatcher?.cancel()
+        botItemsWatcher = nil
+    }
+
     @objc private func selectPlacement(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let mode = PlacementMode(rawValue: raw) else { return }
@@ -3052,7 +3377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func activateToastTarget() {
         hideToast()
         if let target = lastToastTarget {
-            AppActivation.activateOwnerApp(isOrca: target.isOrca, kind: target.kind)
+            AppActivation.jumpToSession(target)
         } else {
             focusOrca()
         }
@@ -3067,7 +3392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isOwnerFrontmost: ownerFrontmost
         ) else { return }
 
-        lastToastTarget = (isOrca: event.isOrca, kind: event.kind)
+        lastToastTarget = event.jumpTarget
         toastDismissWork?.cancel()
         toastView.titleText = event.title
         toastView.subtitleText = event.subtitle
